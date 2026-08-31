@@ -1,4 +1,6 @@
 import os
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
 import json
 import random
 import asyncio
@@ -49,16 +51,14 @@ def init_rag_engine():
     return index.as_query_engine(llm=llm)
 
 
-# The RAG engine depends on a local Ollama server + a populated knowledge
-# base folder. Neither is guaranteed to be available every time this app
-# runs, so we fail soft: the whole dashboard still works (using the
-# rule-based precedent match below), just without the LLM-generated
-# ordinance explanation.
-try:
-    query_engine = init_rag_engine()
-except Exception as _rag_err:
-    print(f"[WARN] RAG engine unavailable, continuing without it: {_rag_err}")
-    query_engine = None
+# RAG embedding blocks the Flet window. Keep it off unless BRGY_INIT_RAG=1.
+query_engine = None
+if os.environ.get("BRGY_INIT_RAG", "").strip().lower() in ("1", "true", "yes"):
+    try:
+        query_engine = init_rag_engine()
+    except (Exception, KeyboardInterrupt) as _rag_err:
+        print(f"[WARN] RAG engine unavailable, continuing without it: {_rag_err}")
+        query_engine = None
 
 
 # ==========================================
@@ -459,7 +459,7 @@ def main(page: ft.Page):
             except Exception:
                 pass
 
-    content_container = ft.Container(expand=True)
+    content_container = ft.Container(expand=True, bgcolor="#0B0F17")
 
     def set_view(control):
         content_container.content = control
@@ -507,22 +507,29 @@ def main(page: ft.Page):
         return ft.Container(
             expand=True, bgcolor="#0B0F17", alignment=ft.Alignment.CENTER,
             content=ft.Container(
-                width=380, bgcolor=CARD_BG, border=ft.Border.all(1, CARD_BORDER),
+                width=420, bgcolor=CARD_BG, border=ft.Border.all(1, CARD_BORDER),
                 border_radius=12, padding=30,
-                content=ft.Column([
-                    ft.Row([ft.Icon("account_balance", color=ACCENT_GREEN, size=32),
-                            ft.Text("BRGYSentiSense", size=20, weight="bold", color="white")]),
-                    ft.Text("Naga City · Decision Support System", size=12, color=TEXT_MUTED),
-                    ft.Container(height=20),
-                    name_field,
-                    ft.Container(height=10),
-                    role_dd,
-                    ft.Container(height=10),
-                    error_text,
-                    ft.Container(height=10),
-                    ft.Button(content="Log In", bgcolor=ACCENT_GREEN, color="white", width=320, on_click=do_login),
-                ])
-            )
+                content=ft.Column(
+                    [
+                        ft.Row([
+                            ft.Icon(ft.Icons.ACCOUNT_BALANCE, color=ACCENT_GREEN, size=32),
+                            ft.Text("BRGYSentiSense", size=20, weight="bold", color="white"),
+                        ]),
+                        ft.Text("Naga City · Decision Support System", size=12, color=TEXT_MUTED),
+                        ft.Container(height=20),
+                        name_field,
+                        ft.Container(height=10),
+                        role_dd,
+                        ft.Container(height=10),
+                        error_text,
+                        ft.Container(height=10),
+                        ft.Button(content="Log In", bgcolor=ACCENT_GREEN, color="white", width=320, on_click=do_login),
+                    ],
+                    tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=0,
+                ),
+            ),
         )
 
     # ------------------------------------------------------------
@@ -630,13 +637,19 @@ def main(page: ft.Page):
     # ADMIN VIEW
     # ------------------------------------------------------------
     def build_admin_view():
+        def safe_ico(name, size=16, color=None):
+            if isinstance(name, str):
+                enum_name = name.upper().replace(" ", "_")
+                name = getattr(ft.Icons, enum_name, ft.Icons.CIRCLE)
+            return ft.Icon(name, size=size, color=color)
+
         nav_items = {}
         nav_selected = {"key": "dashboard"}
         admin_main = ft.Container(expand=True)
         urgent_badge = ft.Text("0", size=10, color="white")
 
         def make_nav_item(key, icon, label, badge_control=None):
-            children = [ft.Icon(icon, size=18, color=TEXT_MUTED), ft.Text(label, color=TEXT_MUTED)]
+            children = [safe_ico(icon, size=18, color=TEXT_MUTED), ft.Text(label, color=TEXT_MUTED)]
             if badge_control is not None:
                 children.append(ft.Container(
                     content=badge_control, bgcolor=ACCENT_RED,
@@ -686,7 +699,7 @@ def main(page: ft.Page):
             sector_rows = []
             for b in breakdown:
                 icon, color = icon_map.get(b["sector"], ("label", TEXT_MUTED))
-                sector_rows.append(ft.Row([ft.Icon(icon, color=color, size=16),
+                sector_rows.append(ft.Row([safe_ico(icon, color=color, size=16),
                                             ft.Text(f"{b['sector']}: {b['count']} ({b['pct']}%)", size=12, color="white")]))
             if not sector_rows:
                 sector_rows = [ft.Text("No complaints yet.", size=12, color=TEXT_MUTED)]
@@ -888,15 +901,23 @@ def main(page: ft.Page):
                 data_table.rows = build_rows()
                 page.update()
 
+            def on_status_change(e):
+                status_filter["value"] = status_dd.value or "All"
+                refresh_table()
+
+            def on_sector_change(e):
+                sector_filter["value"] = sector_dd.value or "All"
+                refresh_table()
+
             status_dd = ft.Dropdown(
                 label="Status", width=160, value="All",
                 options=[ft.DropdownOption(s, s) for s in ["All", "Pending", "Approved", "Overridden"]],
-                on_change=lambda e: (status_filter.__setitem__("value", e.control.value), refresh_table())
+                on_select=on_status_change,
             )
             sector_dd = ft.Dropdown(
                 label="Sector", width=160, value="All",
                 options=[ft.DropdownOption(s, s) for s in ["All", "Infrastructure", "Safety", "Health", "General"]],
-                on_change=lambda e: (sector_filter.__setitem__("value", e.control.value), refresh_table())
+                on_select=on_sector_change,
             )
 
             queue_card = ft.Container(
@@ -905,7 +926,7 @@ def main(page: ft.Page):
                     ft.Row([
                         ft.Text("🚨 Case Queue", size=13, weight="bold", color="white"),
                         ft.Row([status_dd, sector_dd,
-                                ft.IconButton(icon="refresh", icon_color=ACCENT_BLUE, tooltip="Refresh",
+                                ft.IconButton(icon=ft.Icons.REFRESH, icon_color=ACCENT_BLUE, tooltip="Refresh",
                                               on_click=refresh_table)], spacing=10)
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     ft.Container(height=8),
@@ -1207,7 +1228,7 @@ def main(page: ft.Page):
         sidebar = ft.Container(
             width=240, bgcolor="#0F141C", border=ft.Border.only(right=ft.BorderSide(1, CARD_BORDER)), padding=15,
             content=ft.Column([
-                ft.Row([ft.Icon("account_balance", color=ACCENT_GREEN, size=28),
+                ft.Row([safe_ico("account_balance", color=ACCENT_GREEN, size=28),
                         ft.Column([ft.Text("BRGYSentiSense", size=16, weight="bold", color="white"),
                                    ft.Text("Naga City · Brgy. Admin", size=11, color=TEXT_MUTED)], spacing=1)]),
                 ft.Divider(height=20, color=CARD_BORDER),
@@ -1247,4 +1268,5 @@ def main(page: ft.Page):
     goto_login()
 
 
-ft.run(main)
+if __name__ == "__main__":
+    ft.run(main, view=ft.AppView.FLET_APP)
