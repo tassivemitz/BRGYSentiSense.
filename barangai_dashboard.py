@@ -443,7 +443,15 @@ def main(page: ft.Page):
     active_view_token = {"name": "boot"}  # used to stop polling loops on navigation
 
     def show_toast(msg):
-        page.open(ft.SnackBar(content=ft.Text(msg)))
+        sb = ft.SnackBar(content=ft.Text(msg))
+        if hasattr(page, "show_dialog"):
+            page.show_dialog(sb)
+        elif hasattr(page, "open"):
+            page.open(sb)
+        elif hasattr(page, "snack_bar"):
+            page.snack_bar = sb
+            sb.open = True
+            page.update()
 
     async def poll_view(token, refresh_fn, interval=4):
         """Re-runs refresh_fn every `interval` seconds, but only while the
