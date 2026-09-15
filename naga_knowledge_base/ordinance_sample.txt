@@ -1,19 +1,102 @@
 NAGA CITY LOCAL GOVERNANCE KNOWLEDGE BASE & ORDINANCE EXTRACTS
 
-1. PEACE AND ORDER / NOISE POLLUTION (ORDINANCE NO. 2004-039)
-- Section 1: Prohibition of Loud Sound Structures. It shall be unlawful for any person to operate or play any videoke, karaoke, or sound amplifier that produces loud, unwarranted noise during nighttime hours (10:00 PM to 6:00 AM) within residential zones in Naga City.
-- Section 2: Penalties and Summons (Patawag). First-time offenders shall receive a verbal warning and blotter recording. Second-time offenders shall be issued an official Barangay Summons (Patawag) for mediation before the Lupon Tagapamayapa.
-- Section 3: Lupon Mediation. Unresolved noise disputes after three (3) failed mediation sessions shall be escalated to the Naga City Police Office (NCPO) with a Certificate to File Action.
+1. INFRASTRUCTURE: STREET LIGHTING & ELECTRICAL POWER
+[Ordinance]: Naga City Resolution No. 2024-INF-030 (CASURECO II Joint Public Streetlight Restoration Protocol)
+- Scope: Maintenance, emergency repair, and rapid replacement of broken streetlights, busted bulbs, unlit bridges, and hazardous electrical wiring across all 27 barangays of Naga City.
+- Standard Operating Procedure (SOP):
+  * Inspection: Barangay Infrastructure Committee and CASURECO II technical crew inspect reported unlit thoroughfares or broken streetlights within 24 to 48 hours.
+  * Rapid Replacement: Defective fixtures, LED streetlights, and pundidong bumbilya must be replaced within 48 to 72 hours.
+  * Safety Measures: For dangling electrical wires or dark pedestrian zones/bridges (e.g. tulay), deploy high-visibility hazard warning markers and temporary solar safety lights immediately.
+- Lead Agencies: Barangay Committee on Infrastructure, City Engineering Office (CEO), and CASURECO II.
+- Precedent Reference: "Barangay Infrastructure Resolution #2024-INF-088 (CASURECO II Joint Streetlight Restoration Protocol: Zone 2 Bridge & Main Thoroughfare)"
 
-2. INFRASTRUCTURE AND ROAD OBSTRUCTIONS (ORDINANCE NO. 2018-012)
-- Section 1: Unlawful Road Obstructions. Unused construction materials, illegal parking, and excavated roads (lubak or damaged pavement) left unattended for more than 48 hours on public barangay roads are declared public nuisances.
-- Section 2: Barangay Action. The Barangay Committee on Infrastructure shall inspect reported road hazards within 24 hours. Emergency repairs or temporary hazard signage (warning cones/lights) must be deployed immediately.
+2. INFRASTRUCTURE: SOLID WASTE MANAGEMENT & DRAINAGE CLEARING
+[Ordinance]: Naga City Ordinance No. 2023-07 (Solid Waste Management & Drainage Canal Clearing Protocol)
+- Scope: Prohibits dumping of garbage, construction debris, plastic waste, or carcasses in public canals (estero/kanal), waterways, and road gutters. Enforces mandatory desilting and unclogging of blocked drainage.
+- Standard Operating Procedure (SOP):
+  * Canal Inspection: Deploy Barangay Sanitation Committee and Barangay Clean-up Crew within 24 hours of report.
+  * Declogging & Hauling: Extract blocked solid waste, mud, and silt from obstructed drainage lines to prevent flooding. Coordinate with Solid Waste Management Office (SWMO) / CENRO for debris hauling.
+  * Anti-Littering Enforcement: Issue official citation tickets to violators dumping garbage in drainage systems pursuant to Ordinance No. 2023-07.
+- Lead Agencies: Barangay Sanitation Committee, City Environment & Natural Resources Office (CENRO), SWMO.
+- Precedent Reference: "Barangay Environmental Order #2024-ENV-019 (Zone 4 Canal Declogging & Anti-Dumping Enforcement)"
 
-3. DENGUE AND SANITATION MANAGEMENT (CITY HEALTH CODE)
-- Section 1: Fogging and Breeding Site Elimination. Upon receiving reports of suspected dengue cases or high mosquito concentration in any zone/purok, the Barangay Health Workers (BHW) and City Health Office shall execute fogging operations within 48 hours.
-- Section 2: Medical Assistance. Residents exhibiting symptoms shall be referred to the nearest Barangay Health Center for free NS1 antigen testing.
+3. INFRASTRUCTURE: ROADWAYS, BRIDGES & OBSTRUCTIONS
+[Ordinance]: Naga City Ordinance No. 2018-012 (Public Thoroughfare & Road Safety Enforcement)
+- Scope: Regulates road excavations, potholes (lubak), collapsed pavements, damaged bridges (tulay), and unlawful obstructions on public thoroughfares.
+- Standard Operating Procedure (SOP):
+  * Hazard Inspection: Barangay Committee on Infrastructure shall inspect reported road hazards and bridge defects within 24 hours.
+  * Accident Prevention: Temporary safety hazard markers (warning cones, yellow caution tape, or solar hazard blinkers) must be deployed immediately.
+  * Agency Referral: Submit immediate endorsement to City Engineering Office (CEO) or DPWH for structural repair.
+- Lead Agencies: Barangay Committee on Infrastructure, City Engineering Office (CEO), Naga City Traffic Management Center.
+- Precedent Reference: "Barangay Infrastructure Resolution #2024-INF-045 (Zone 1 Bridge Repair & Road Resurfacing Protocol)"
 
-4. KATARUNGANG PAMBARANGAY PROCEDURAL FLOW (RA 7160 / LOCAL GOVERNMENT CODE)
-- Step 1: Filing of Complaint. Complainant pays minimal docket fee and files written complaint.
-- Step 2: Summons Issuance. Punong Barangay issues summons to respondent within 3 days.
-- Step 3: Conciliation. Mediation takes place within 15 days from initial hearing.
+4. SAFETY: PEACE AND ORDER / NOISE POLLUTION & VIDEOKE
+[Ordinance]: Naga City Ordinance No. 2004-039 (Anti-Noise Pollution & Videoke Regulation Act)
+- Scope: Regulates unwarranted noise from videoke machines, karaoke bars, sound amplifiers, and loud gatherings within residential zones in Naga City.
+- Quiet Hours: Mandatory quiet hours strictly enforced from 10:00 PM to 6:00 AM daily.
+- Standard Operating Procedure (SOP):
+  * 1st Infraction: On-duty Barangay Peacekeeping Action Team (BPAT) or Tanod dispatched within 15 minutes to issue verbal warning and blotter entry.
+  * 2nd Infraction: Issue official Barangay Summons (Patawag) for mediation before the Lupon Tagapamayapa.
+  * Escalation: Repeated non-compliance escalated to Naga City Police Office (NCPO) with Certificate to File Action (CFA).
+- Lead Agencies: Barangay Peacekeeping Action Team (BPAT), Barangay Tanod, Naga City Police Office (NCPO).
+- Precedent Reference: "Barangay Settlement Record Case #2024-KP-042 (Zone 4 Peace & Order Resolution: Videoke Curfew Enforcement)"
+
+5. SAFETY: PUBLIC DISTURBANCE, INTOXICATION & CURFEW
+[Ordinance]: Naga City Ordinance No. 2015-055 (Curfew & Community Public Safety Act)
+- Scope: Regulates public intoxication (lasing na nagwawala), street altercations (away / rambulan), minors curfew, and dangerous community behavior.
+- Standard Operating Procedure (SOP):
+  * Immediate Dispatch: Tanod / BPAT patrol team dispatched immediately within 15 minutes to de-escalate disturbance.
+  * Protective Custody: Detain unruly intoxicated persons at the Barangay Hall holding desk until sobriety; refer minors to BCPC/CSWDO.
+  * Blotter Documentation: Record full incident details in the Barangay Police Blotter; prepare summons or police referral if injuries or threats occurred.
+- Lead Agencies: Barangay Tanod, BPAT, Naga City Police Office (NCPO).
+- Precedent Reference: "Barangay Safety Incident Report #2024-SAF-067 (Zone 3 Public Disturbance De-escalation & Blotter Resolution)"
+
+6. HEALTH: DENGUE PREVENTION & VECTOR CONTROL
+[Ordinance]: City Health Ordinance No. 2019-011 (Sanitation and Dengue Vector Control Code)
+- Scope: Prevention and containment of dengue clusters, stagnant water breeding grounds, and vector-borne diseases.
+- Standard Operating Procedure (SOP):
+  * Aksyon 4S Mobilization: Barangay Health Workers (BHW) and BHERT conduct on-site search-and-destroy inspection within 24 hours.
+  * Chemical Treatment: Coordinate targeted fogging and larvicidal treatment with the Naga City Health Office (CHO).
+  * Medical Referral: Direct symptomatic residents to the Barangay Health Station for free NS1 Dengue Rapid Antigen Testing and paracetamol.
+- Lead Agencies: Barangay Health Workers (BHW), Barangay Health Emergency Response Team (BHERT), City Health Office (CHO).
+- Precedent Reference: "City Health Protocol No. 2024-HP-015 (Zone Dengue Cluster Misting & BHW Active Case Tracking)"
+
+7. HEALTH: RABIES & STRAY ANIMAL SANITATION
+[Ordinance]: Republic Act No. 9482 (Anti-Rabies Act) & Naga City Veterinary Code
+- Scope: Control of stray dogs/cats (layas na ido/ayam), animal bite emergencies, and sanitary disposal of dead animals (gadan na hayop).
+- Standard Operating Procedure (SOP):
+  * Stray Animal Containment: Coordinate with City Veterinary Office for impounding aggressive or stray animals.
+  * Sanitary Carcass Disposal: Immediate lime treatment and deep burial of dead animals within 6 hours to prevent biological contamination.
+  * Animal Bite Center Referral: Direct bite victims to Naga City Animal Bite Center for urgent post-exposure prophylaxis (PEP) vaccination.
+- Lead Agencies: City Veterinary Office, Barangay Sanitation Committee, BHW.
+- Precedent Reference: "City Health Protocol No. 2024-HP-032 (Zone 5 Stray Animal Impounding & Anti-Rabies Vaccination Directive)"
+
+8. DISPUTE: KATARUNGANG PAMBARANGAY PROCEDURAL FLOW & SUMMONS
+[Law]: Republic Act No. 7160, Chapter VII (Sections 399-422, Katarungang Pambarangay Law)
+- Scope: Mandatory conciliation and amicable settlement of neighborhood disputes, unpaid debts, property boundaries, and interpersonal conflicts before court filing.
+- Standard Operating Procedure (SOP) & KP Form 7 (Sumbong):
+  * Filing & Docketing: Complainant submits oral or written grievance. Barangay Secretary enters record into Lupon Docket and generates KP Form No. 7 (Sumbong).
+  * Summons Issuance (KP Form No. 9): Punong Barangay issues official Summons (Patawag) to respondent within 3 to 5 working days (RA 7160 Sec. 410).
+  * 1st Conciliation Hearing: Punong Barangay mediates between parties within 15 days from filing.
+  * Pangkat ng Tagapagkasundo / CFA: If mediation fails, dispute is referred to 3-member Pangkat, or Certificate to File Action (KP Form 20) is issued for court proceedings.
+- Lead Agencies: Lupon Tagapamayapa, Office of the Punong Barangay, Barangay Secretary.
+- Precedent Reference: "Barangay Settlement Record Case #2024-KP-055 (Zone 3 Lupon Tagapamayapa: Amicable Settlement on Boundary and Overhanging Tree Dispute)"
+
+9. DISPUTE: NEIGHBORHOOD CONCILIATION & ARBITRATION STANDARDS
+[Law]: DILG Katarungang Pambarangay Handbook & Supreme Court Administrative Circular No. 14-93
+- Scope: Legal mediation standards for debt collection (utang), slander/defamation (paninirang-puri/tsismis), property encroachment, and neighbor altercations.
+- Standard Operating Procedure (SOP):
+  * Pre-condition to Court: No civil suit or minor criminal complaint may be filed in court without prior certification of failed barangay conciliation.
+  * Amicable Settlement (Kasunduang Pag-aayos): Legally binding after 10 days, executory with the full force and effect of a judicial court decision.
+- Lead Agencies: Lupon Tagapamayapa Conciliation Committee.
+- Precedent Reference: "Barangay Settlement Record Case #2024-KP-078 (Zone 1 Conciliation Agreement on Unpaid Loan Settlement and Payment Schedule)"
+
+10. GENERAL: CITIZEN'S CHARTER & ADMINISTRATIVE SERVICES
+[Ordinance]: Naga City Citizen's Charter & Barangay Administrative Services Protocol
+- Scope: Frontline processing of Certificate of Indigency, Barangay Clearance, Residency Certification, First-Time Jobseekers Assistance (RA 11261), and general citizen inquiries.
+- Standard Operating Procedure (SOP):
+  * Front Desk Triage: Front Desk Officer reviews resident records under the Anti-Padrino chronological queue within 15 minutes.
+  * Eligibility Verification: Validate residency status against the Barangay Masterlist or indigent record ledger.
+  * Document Issuance: Endorse for Punong Barangay signature; issue certificate or clearance within 24 to 48 hours pursuant to the Citizen's Charter.
+- Lead Agencies: Barangay Secretary Front Desk, Office of the Punong Barangay, Administrative Staff.
+- Precedent Reference: "Barangay Citizen Grievance & Administrative Redressal Record #2024-ADM-003"
