@@ -1,3 +1,7 @@
-
 __pycache__/
 *.pyc
+
+# Large raw PDF summons archives (extracted into CSV training sets)
+datasets/SUMMON/
+datasets/pdf_summons_10k_bikol_tagalog/
+datasets/pdf_summons_15k_codeswitched/
