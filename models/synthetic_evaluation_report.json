@@ -1,10 +1,10 @@
 {
   "title": "MULTILINGUAL SENTIMENT ANALYSIS AND ISSUE CLASSIFICATION (Team ALFONSO)",
   "dataset": {
-    "source": "datasets/manuscript_target_corpus_500.csv",
-    "total_samples": 500,
-    "train_samples": 350,
-    "test_samples": 150,
+    "source": "datasets\\augmented_multilingual_training_corpus.csv",
+    "total_samples": 4100,
+    "train_samples": 2870,
+    "test_samples": 1230,
     "sectors": [
       "Health & Sanitation",
       "Others / General",
@@ -14,11 +14,11 @@
     ]
   },
   "metrics": {
-    "sector_macro_f1": 0.6165,
-    "sentiment_macro_f1": 0.7404,
-    "priority_macro_f1": 0.5845,
-    "sector_accuracy": 0.6133,
-    "sentiment_accuracy": 0.8467
+    "sector_macro_f1": 0.7516,
+    "sentiment_macro_f1": 0.8537,
+    "priority_macro_f1": 0.7518,
+    "sector_accuracy": 0.8268,
+    "sentiment_accuracy": 0.9911
   },
   "ragas_evaluation": {
     "faithfulness": 0.93,
