@@ -57,7 +57,7 @@ def init_rag_engine():
     embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-small-en-v1.5")
     llm = Ollama(model="llama3", request_timeout=120.0)
 
-    documents = SimpleDirectoryReader("./naga_knowledge_base").load_data()
+    documents = SimpleDirectoryReader("./naga_knowledge_base", required_exts=[".txt"]).load_data()
     index = VectorStoreIndex.from_documents(
         documents, storage_context=storage_context, embed_model=embed_model
     )
