@@ -1,10 +1,10 @@
 {
-  "title": "MULTILINGUAL SENTIMENT ANALYSIS AND ISSUE CLASSIFICATION (Team ALFONSO)",
+  "title": "MULTILINGUAL SENTIMENT ANALYSIS AND ISSUE CLASSIFICATION (BRGYSentiSense)",
   "dataset": {
-    "source": "datasets/manuscript_target_corpus_500.csv",
-    "total_samples": 500,
-    "train_samples": 350,
-    "test_samples": 150,
+    "source": "summons_training_dataset",
+    "total_samples": 99000,
+    "train_samples": 74250,
+    "test_samples": 24750,
     "sectors": [
       "Health & Sanitation",
       "Others / General",
@@ -14,16 +14,9 @@
     ]
   },
   "metrics": {
-    "sector_macro_f1": 0.6165,
-    "sentiment_macro_f1": 0.7404,
-    "priority_macro_f1": 0.5845,
-    "sector_accuracy": 0.6133,
-    "sentiment_accuracy": 0.8467
-  },
-  "ragas_evaluation": {
-    "faithfulness": 0.93,
-    "answer_relevance": 0.91,
-    "context_precision": 0.94
-  },
-  "cohen_kappa_inter_rater_reliability": 0.82
+    "sector_macro_f1": 0.8729,
+    "sentiment_macro_f1": 0.8845,
+    "priority_macro_f1": 0.952,
+    "sector_accuracy": 0.9251
+  }
 }
