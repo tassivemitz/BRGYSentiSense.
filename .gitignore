@@ -3,8 +3,11 @@ __pycache__/
 *.zip
 *.csv
 *.pt
+*.bin
 *.safetensors
 *.sqlite3
-chroma_db_naga/
-hpc_transformer_checkpoints/
+chroma_db_naga*/
+hpc_transformer_checkpoints*/
 hpc_pdf_cache/
+summons_training_dataset/
+.venv*/

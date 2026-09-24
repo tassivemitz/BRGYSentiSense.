@@ -5,6 +5,10 @@ BRGYSentiSense - RAG & Legal Decision Support Service
 Queries local Naga City knowledge base (chroma_db_naga / naga_knowledge_base)
 to retrieve relevant ordinances, standard operating procedures (SOPs),
 and synthesize step-by-step action plans for Barangay Officers.
+
+Retrieval Strategy (Priority Order):
+  1. ChromaDB + BGE-M3 multilingual semantic search (via Ollama)
+  2. TF-IDF cosine similarity fallback (if Ollama unavailable)
 ================================================================================
 """
 
@@ -14,14 +18,50 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
 
 try:
-    import chromadb
+    import chromadb  # type: ignore
     CHROMA_AVAILABLE = True
 except ImportError:
     CHROMA_AVAILABLE = False
 
+try:
+    import ollama as ollama_client  # type: ignore
+    OLLAMA_AVAILABLE = True
+except ImportError:
+    OLLAMA_AVAILABLE = False
+
 BASE_DIR = Path(__file__).resolve().parent
 CHROMA_DIR = BASE_DIR / "chroma_db_naga"
 KB_DIR = BASE_DIR / "naga_knowledge_base"
+
+# BGE-M3: Multilingual embedding model for Bikol/Filipino/Tagalog semantic search
+EMBED_MODEL = "bge-m3"
+
+
+class OllamaBGEM3EmbeddingFunction(chromadb.EmbeddingFunction):
+    """Custom ChromaDB embedding function using Ollama's bge-m3 model."""
+
+    def __init__(self):
+        pass
+
+    def __call__(self, input: list[str]) -> list[list[float]]:
+        embeddings = []
+        for i in range(0, len(input), 10):
+            batch = input[i:i+10]
+            result = ollama_client.embed(model=EMBED_MODEL, input=batch)
+            batch_embeddings = result.get("embeddings", [])
+            embeddings.extend(batch_embeddings)
+        return embeddings
+
+    @staticmethod
+    def name() -> str:
+        return "ollama_bge_m3"
+
+    def get_config(self) -> dict:
+        return {"model_name": EMBED_MODEL}
+
+    @classmethod
+    def build_from_config(cls, config: dict) -> "OllamaBGEM3EmbeddingFunction":
+        return cls()
 
 SECTOR_MAP_TERMS = {
     "Public Safety": [
@@ -125,7 +165,8 @@ def get_sla(sector: str, priority: str) -> str:
 
 def load_knowledge_base_sections() -> list[str]:
     """
-    Loads text sections from ChromaDB PersistentClient or directly from naga_knowledge_base text files.
+    Loads text sections from naga_knowledge_base text files and/or ChromaDB.
+    Used as corpus for the TF-IDF fallback retriever.
     """
     sections: list[str] = []
 
@@ -168,8 +209,89 @@ _CACHED_SECTIONS: list[str] = []
 _CACHED_VECTORIZER: TfidfVectorizer | None = None
 _CACHED_DOC_MATRIX = None
 
+# ChromaDB + BGE-M3 semantic search engine cache
+_CHROMA_COLLECTION = None
+_CHROMA_READY = False
+
+
+def _init_chroma_search():
+    """
+    Initializes ChromaDB collection with BGE-M3 Ollama embedding function
+    for multilingual semantic search (Bikol/Filipino/English).
+    """
+    global _CHROMA_COLLECTION, _CHROMA_READY
+    if _CHROMA_READY:
+        return _CHROMA_COLLECTION
+
+    if CHROMA_AVAILABLE and OLLAMA_AVAILABLE and CHROMA_DIR.exists():
+        try:
+            ollama_ef = OllamaBGEM3EmbeddingFunction()
+            client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+            _CHROMA_COLLECTION = client.get_collection(
+                name="naga_ordinances",
+                embedding_function=ollama_ef
+            )
+            if _CHROMA_COLLECTION.count() > 0:
+                _CHROMA_READY = True
+                print(f"[RAG] ChromaDB + BGE-M3 semantic search initialized ({_CHROMA_COLLECTION.count()} docs)")
+            else:
+                _CHROMA_COLLECTION = None
+        except Exception as e:
+            print(f"[RAG] ChromaDB init failed, using TF-IDF fallback: {e}")
+            _CHROMA_COLLECTION = None
+
+    return _CHROMA_COLLECTION
+
+
+def chromadb_semantic_search(query: str, sector: str = "", n_results: int = 3) -> str:
+    """
+    Performs multilingual semantic search over the ChromaDB knowledge base
+    using BGE-M3 embeddings via Ollama. Returns the best matching section.
+
+    Args:
+        query: The complaint text in Bikol/Filipino/English
+        sector: Optional sector filter to constrain retrieval
+        n_results: Number of top results to consider
+    """
+    collection = _init_chroma_search()
+    if collection is None:
+        return ""
+
+    try:
+        # Build where filter for sector-constrained retrieval
+        where_filter = None
+        if sector and sector not in ("Others / General", "General"):
+            where_filter = {"sector": {"$eq": sector}}
+
+        results = collection.query(
+            query_texts=[query],
+            n_results=n_results,
+            where=where_filter,
+            include=["documents", "metadatas", "distances"]
+        )
+
+        if results and results["documents"] and results["documents"][0]:
+            # Return the best matching document
+            return results["documents"][0][0].strip()
+    except Exception as e:
+        # If sector-filtered query fails, retry without filter
+        try:
+            results = collection.query(
+                query_texts=[query],
+                n_results=n_results,
+                include=["documents", "metadatas", "distances"]
+            )
+            if results and results["documents"] and results["documents"][0]:
+                return results["documents"][0][0].strip()
+        except Exception:
+            pass
+        print(f"[RAG] Semantic search failed: {e}")
+
+    return ""
+
 
 def get_rag_search_engine(force_reload: bool = False):
+    """TF-IDF fallback retrieval engine (used when ChromaDB/Ollama unavailable)."""
     global _CACHED_SECTIONS, _CACHED_VECTORIZER, _CACHED_DOC_MATRIX
     if force_reload or not _CACHED_SECTIONS:
         _CACHED_SECTIONS = load_knowledge_base_sections()
@@ -322,90 +444,102 @@ def generate_action_plan(
     elif sec_norm in ("General", "Others / General", "Others/General", "General / Others"):
         sector = "Others / General"
 
-    # 1. Sector-Constrained Knowledge Base Retrieval
-    # Filter sections strictly matching the predicted sector using explicit section headers
-    def get_section_sector(sec_text: str) -> str:
-        header = sec_text.splitlines()[0].upper() if sec_text else ""
-        if any(k in header for k in ["1. INFRASTRUCTURE", "2. INFRASTRUCTURE", "3. INFRASTRUCTURE"]):
-            return "Public Infrastructure"
-        if any(k in header for k in ["5. SAFETY", "PUBLIC SAFETY"]):
-            return "Public Safety"
-        if any(k in header for k in ["6. HEALTH", "7. HEALTH"]):
-            return "Health & Sanitation"
-        if any(k in header for k in ["4. SAFETY: PEACE", "8. DISPUTE", "9. DISPUTE"]):
-            return "Peace & Order"
-        if any(k in header for k in ["10. GENERAL", "CITIZEN"]):
+    # ========================================================================
+    # 1. PRIMARY: ChromaDB + BGE-M3 Semantic Search (Multilingual)
+    # ========================================================================
+    # Try semantic search first — this handles Bikol/Filipino/Tagalog queries
+    # better than TF-IDF because BGE-M3 understands multilingual semantics.
+    best_sec = chromadb_semantic_search(complaint_text, sector=sector, n_results=3)
+
+    # ========================================================================
+    # 2. FALLBACK: Keyword Matching + TF-IDF (if semantic search returned nothing)
+    # ========================================================================
+    if not best_sec:
+        sections, vectorizer, doc_matrix = get_rag_search_engine()
+
+        # Sector-Constrained Knowledge Base Retrieval
+        # Filter sections strictly matching the predicted sector using explicit section headers
+        def get_section_sector(sec_text: str) -> str:
+            header = sec_text.splitlines()[0].upper() if sec_text else ""
+            if any(k in header for k in ["1. INFRASTRUCTURE", "2. INFRASTRUCTURE", "3. INFRASTRUCTURE"]):
+                return "Public Infrastructure"
+            if any(k in header for k in ["5. SAFETY", "PUBLIC SAFETY"]):
+                return "Public Safety"
+            if any(k in header for k in ["6. HEALTH", "7. HEALTH"]):
+                return "Health & Sanitation"
+            if any(k in header for k in ["4. SAFETY: PEACE", "8. DISPUTE", "9. DISPUTE"]):
+                return "Peace & Order"
+            if any(k in header for k in ["10. GENERAL", "CITIZEN"]):
+                return "Others / General"
             return "Others / General"
-        return "Others / General"
 
-    sector_filtered_sections = [
-        sec for sec in sections if get_section_sector(sec) == sector
-    ]
-    if not sector_filtered_sections:
-        sector_filtered_sections = sections
+        sector_filtered_sections = [
+            sec for sec in sections if get_section_sector(sec) == sector
+        ]
+        if not sector_filtered_sections:
+            sector_filtered_sections = sections
 
-    # Domain sub-topic routing priority
-    c_lower = complaint_text.lower()
-    best_sec = ""
-    if sector == "Public Infrastructure":
-        if any(w in c_lower for w in ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "kuryente", "casureco"]):
-            sec_matches = [s for s in sector_filtered_sections if "1. INFRASTRUCTURE" in s]
+        # Domain sub-topic routing priority
+        c_lower = complaint_text.lower()
+        if sector == "Public Infrastructure":
+            if any(w in c_lower for w in ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "kuryente", "casureco"]):
+                sec_matches = [s for s in sector_filtered_sections if "1. INFRASTRUCTURE" in s]
+                if sec_matches:
+                    best_sec = sec_matches[0]
+            elif any(w in c_lower for w in ["kanal", "estero", "barado", "basura", "drainage", "declog"]):
+                sec_matches = [s for s in sector_filtered_sections if "2. INFRASTRUCTURE" in s]
+                if sec_matches:
+                    best_sec = sec_matches[0]
+            elif any(w in c_lower for w in ["kalsada", "dalan", "tinampo", "tulay", "lubak", "manhole", "daan", "raot"]):
+                sec_matches = [s for s in sector_filtered_sections if "3. INFRASTRUCTURE" in s]
+                if sec_matches:
+                    best_sec = sec_matches[0]
+        elif sector == "Health & Sanitation":
+            if any(w in c_lower for w in ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "patay", "bangkay"]):
+                sec_matches = [s for s in sector_filtered_sections if "7. HEALTH" in s]
+                if sec_matches:
+                    best_sec = sec_matches[0]
+            elif any(w in c_lower for w in ["dengue", "lamok", "fogging", "misting", "larvicidal"]):
+                sec_matches = [s for s in sector_filtered_sections if "6. HEALTH" in s]
+                if sec_matches:
+                    best_sec = sec_matches[0]
+        elif sector == "Peace & Order":
+            if any(w in c_lower for w in ["videoke", "karaoke", "ingay", "ribok", "patugtog", "sound"]):
+                sec_matches = [s for s in sector_filtered_sections if "4. SAFETY" in s or "VIDEOKE" in s]
+                if sec_matches:
+                    best_sec = sec_matches[0]
+            elif any(w in c_lower for w in ["utang", "loan", "pera", "boundary", "bakod", "lote", "tsismis", "patawag", "summons", "lupon", "kp form", "alitan", "kapitbahay", "kataid"]):
+                sec_matches = [s for s in sector_filtered_sections if "8. DISPUTE" in s or "9. DISPUTE" in s]
+                if sec_matches:
+                    best_sec = sec_matches[0]
+        elif sector == "Public Safety":
+            sec_matches = [s for s in sector_filtered_sections if "5. SAFETY" in s]
             if sec_matches:
                 best_sec = sec_matches[0]
-        elif any(w in c_lower for w in ["kanal", "estero", "barado", "basura", "drainage", "declog"]):
-            sec_matches = [s for s in sector_filtered_sections if "2. INFRASTRUCTURE" in s]
+        elif sector == "Others / General":
+            sec_matches = [s for s in sector_filtered_sections if "10. GENERAL" in s]
             if sec_matches:
                 best_sec = sec_matches[0]
-        elif any(w in c_lower for w in ["kalsada", "dalan", "tinampo", "tulay", "lubak", "manhole", "daan", "raot"]):
-            sec_matches = [s for s in sector_filtered_sections if "3. INFRASTRUCTURE" in s]
-            if sec_matches:
-                best_sec = sec_matches[0]
-    elif sector == "Health & Sanitation":
-        if any(w in c_lower for w in ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "patay", "bangkay"]):
-            sec_matches = [s for s in sector_filtered_sections if "7. HEALTH" in s]
-            if sec_matches:
-                best_sec = sec_matches[0]
-        elif any(w in c_lower for w in ["dengue", "lamok", "fogging", "misting", "larvicidal"]):
-            sec_matches = [s for s in sector_filtered_sections if "6. HEALTH" in s]
-            if sec_matches:
-                best_sec = sec_matches[0]
-    elif sector == "Peace & Order":
-        if any(w in c_lower for w in ["videoke", "karaoke", "ingay", "ribok", "patugtog", "sound"]):
-            sec_matches = [s for s in sector_filtered_sections if "4. SAFETY" in s or "VIDEOKE" in s]
-            if sec_matches:
-                best_sec = sec_matches[0]
-        elif any(w in c_lower for w in ["utang", "loan", "pera", "boundary", "bakod", "lote", "tsismis", "patawag", "summons", "lupon", "kp form", "alitan", "kapitbahay", "kataid"]):
-            sec_matches = [s for s in sector_filtered_sections if "8. DISPUTE" in s or "9. DISPUTE" in s]
-            if sec_matches:
-                best_sec = sec_matches[0]
-    elif sector == "Public Safety":
-        sec_matches = [s for s in sector_filtered_sections if "5. SAFETY" in s]
-        if sec_matches:
-            best_sec = sec_matches[0]
-    elif sector == "Others / General":
-        sec_matches = [s for s in sector_filtered_sections if "10. GENERAL" in s]
-        if sec_matches:
-            best_sec = sec_matches[0]
 
-    # Fallback to TF-IDF within sector if sub-topic priority did not select
-    if not best_sec and sector_filtered_sections:
-        try:
-            sub_vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
-            sub_mat = sub_vec.fit_transform(sector_filtered_sections)
-            q_vec = sub_vec.transform([complaint_text])
-            sims = cosine_similarity(q_vec, sub_mat)[0].copy()
+        # Final fallback to TF-IDF within sector if sub-topic priority did not select
+        if not best_sec and sector_filtered_sections:
+            try:
+                sub_vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
+                sub_mat = sub_vec.fit_transform(sector_filtered_sections)
+                q_vec = sub_vec.transform([complaint_text])
+                sims = cosine_similarity(q_vec, sub_mat)[0].copy()
 
-            # Boost section if direct complaint words appear in it
-            c_words = [w.strip(".,!?\"'():;") for w in complaint_text.lower().split() if len(w) >= 3]
-            for idx, sec in enumerate(sector_filtered_sections):
-                sec_lower = sec.lower()
-                overlap = sum(1 for w in c_words if w in sec_lower)
-                sims[idx] += overlap * 0.15
+                # Boost section if direct complaint words appear in it
+                c_words = [w.strip(".,!?\"'():;") for w in complaint_text.lower().split() if len(w) >= 3]
+                for idx, sec in enumerate(sector_filtered_sections):
+                    sec_lower = sec.lower()
+                    overlap = sum(1 for w in c_words if w in sec_lower)
+                    sims[idx] += overlap * 0.15
 
-            best_idx = int(sims.argmax())
-            best_sec = sector_filtered_sections[best_idx]
-        except Exception:
-            best_sec = sector_filtered_sections[0] if sector_filtered_sections else ""
+                best_idx = int(sims.argmax())
+                best_sec = sector_filtered_sections[best_idx]
+            except Exception:
+                best_sec = sector_filtered_sections[0] if sector_filtered_sections else ""
 
     # 2. Parse Ordinance Title
     ord_match = re.search(r"\[(?:Ordinance|Law)\]:\s*([^\n\r]+)", best_sec) if best_sec else None

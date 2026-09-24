@@ -2,9 +2,9 @@
   "title": "MULTILINGUAL SENTIMENT ANALYSIS AND ISSUE CLASSIFICATION (BRGYSentiSense)",
   "dataset": {
     "source": "summons_training_dataset",
-    "total_samples": 99000,
-    "train_samples": 74250,
-    "test_samples": 24750,
+    "total_samples": 97492,
+    "train_samples": 73119,
+    "test_samples": 24373,
     "sectors": [
       "Health & Sanitation",
       "Others / General",
@@ -14,9 +14,9 @@
     ]
   },
   "metrics": {
-    "sector_macro_f1": 0.8729,
-    "sentiment_macro_f1": 0.8845,
-    "priority_macro_f1": 0.952,
+    "sector_macro_f1": 0.8711,
+    "sentiment_macro_f1": 0.8256,
+    "priority_macro_f1": 0.9077,
     "sector_accuracy": 0.9251
   }
 }

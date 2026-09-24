@@ -4,10 +4,10 @@ import sys
 # Streamlit runtime compatibility redirect:
 # If mistakenly invoked via 'streamlit run prototype_main.py', redirect execution to web_dashboard.py
 try:
-    from streamlit.runtime.scriptrunner import get_script_run_ctx
+    from streamlit.runtime.scriptrunner import get_script_run_ctx  # type: ignore
     if get_script_run_ctx() is not None:
         import runpy
-        import streamlit as st
+        import streamlit as st  # type: ignore
         web_file = os.path.join(os.path.dirname(__file__), "web_dashboard.py")
         runpy.run_path(web_file, run_name="__main__")
         st.stop()
@@ -34,11 +34,11 @@ except ImportError:
     joblib = None
 
 try:
-    import chromadb
-    from llama_index.core import VectorStoreIndex, SimpleDirectoryReader, StorageContext
-    from llama_index.vector_stores.chroma import ChromaVectorStore
-    from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-    from llama_index.llms.ollama import Ollama
+    import chromadb  # type: ignore
+    from llama_index.core import VectorStoreIndex, SimpleDirectoryReader, StorageContext  # type: ignore
+    from llama_index.vector_stores.chroma import ChromaVectorStore  # type: ignore
+    from llama_index.embeddings.huggingface import HuggingFaceEmbedding  # type: ignore
+    from llama_index.llms.ollama import Ollama  # type: ignore
     RAG_MODULES_AVAILABLE = True
 except ImportError:
     RAG_MODULES_AVAILABLE = False
@@ -54,7 +54,8 @@ def init_rag_engine():
     vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
 
-    embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-small-en-v1.5")
+    # BGE-M3: Multilingual embedding model for Bikol/Filipino/Tagalog semantic search
+    embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-m3")
     llm = Ollama(model="llama3", request_timeout=120.0)
 
     documents = SimpleDirectoryReader("./naga_knowledge_base", required_exts=[".txt"]).load_data()
@@ -2720,9 +2721,9 @@ def main(page: ft.Page):
 
 if __name__ == "__main__":
     try:
-        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        from streamlit.runtime.scriptrunner import get_script_run_ctx  # type: ignore
         if get_script_run_ctx() is not None:
-            import streamlit as st
+            import streamlit as st  # type: ignore
             st.stop()
     except Exception:
         pass

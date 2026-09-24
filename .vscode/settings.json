@@ -1,4 +1,9 @@
 {
-  "pyrefly.enable": false,
-  "python.analysis.typeCheckingMode": "off"
+  "python.defaultInterpreterPath": "/home/lawrenceatienza/miniconda3/bin/python",
+  "python.analysis.typeCheckingMode": "off",
+  "python.analysis.diagnosticSeverityOverrides": {
+    "reportMissingImports": "none",
+    "reportMissingModuleSource": "none"
+  },
+  "pyrefly.enable": false
 }
