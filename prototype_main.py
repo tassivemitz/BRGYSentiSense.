@@ -3,19 +3,24 @@ import sys
 
 # Streamlit runtime compatibility redirect:
 # If mistakenly invoked via 'streamlit run prototype_main.py', redirect execution to web_dashboard.py
-try:
-    from streamlit.runtime.scriptrunner import get_script_run_ctx  # type: ignore
-    if get_script_run_ctx() is not None:
+if any("streamlit" in arg for arg in sys.argv) or "STREAMLIT_SERVER_PORT" in os.environ:
+    try:
         import runpy
         import streamlit as st  # type: ignore
         web_file = os.path.join(os.path.dirname(__file__), "web_dashboard.py")
         runpy.run_path(web_file, run_name="__main__")
         st.stop()
-except Exception:
-    pass
+    except Exception:
+        pass
+
+import warnings
+warnings.filterwarnings("ignore", category=UserWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
 
 import re
 import json
+import base64
 import random
 import sqlite3
 from pathlib import Path
@@ -25,13 +30,41 @@ from datetime import datetime
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-import flet as ft
+import flet as ft  # type: ignore # pyrefly: ignore[missing-import]
 from rag_service import generate_action_plan
+from triage_domain import calibrate_triage, HEALTH_SANITATION_KEYWORDS
+import database
 
 try:
     import joblib
 except ImportError:
     joblib = None
+
+
+# Authentication helper functions
+def authenticate_user(username: str, password: str) -> dict | None:
+    """Authenticate user using the database layer."""
+    return database.authenticate_user(username, password)
+
+
+def register_user(username: str, password: str, role: str = 'resident',
+                  full_name: str = '', designation: str = '',
+                  admin_token: str = None) -> bool:
+    """Register a new user with role-based access control."""
+    # Developer token for admin roles - in production this should be stored securely
+    DEVELOPER_TOKEN = "ALFONSO_DEV_TEAM_2026"  # This would come from environment variables in prod
+
+    # Security check: require valid developer token for official / superadmin roles
+    if role in ("admin", "super_admin", "superadmin"):
+        if not admin_token or admin_token != DEVELOPER_TOKEN:
+            return False
+
+    return database.register_user(username, password, role, full_name, designation, admin_token)
+
+
+def update_user_profile(user_id: int, **kwargs) -> bool:
+    """Update user profile using the database layer."""
+    return database.update_user_profile(user_id, **kwargs)
 
 try:
     import chromadb  # type: ignore
@@ -83,18 +116,6 @@ sentiment_model = None
 language_model = None
 
 if joblib is not None:
-    # Sector classifier
-    for _sec_candidate in ["sector_classifier.pkl", "sector_clf.pkl"]:
-        _p = MODELS_DIR / _sec_candidate
-        if _p.exists():
-            try:
-                _cand = joblib.load(_p)
-                _cand.predict(["test"])
-                sector_model = _cand
-                break
-            except Exception:
-                pass
-
     # Priority classifier
     for _prio_candidate in ["priority_classifier.pkl", "priority_clf.pkl"]:
         _p = MODELS_DIR / _prio_candidate
@@ -127,134 +148,168 @@ if joblib is not None:
         except Exception:
             pass
 
+class TransformerSectorClassifier:
+    def __init__(self, model, tokenizer, torch_module, device):
+        self.model = model
+        self.tokenizer = tokenizer
+        self.torch = torch_module
+        self.device = device
+
+    def _probabilities(self, texts):
+        inputs = self.tokenizer(
+            list(texts),
+            truncation=True,
+            padding=True,
+            max_length=128,
+            return_tensors="pt"
+        ).to(self.device)
+        with self.torch.inference_mode():
+            logits = self.model(**inputs).logits
+            return self.torch.softmax(logits, dim=-1).cpu().numpy()
+
+    def predict_proba(self, texts):
+        return self._probabilities(texts)
+
+    def predict(self, texts):
+        probabilities = self._probabilities(texts)
+        id2label = self.model.config.id2label
+        return [
+            id2label.get(int(class_id), id2label.get(str(int(class_id)), str(class_id)))
+            for class_id in probabilities.argmax(axis=-1)
+        ]
+
+
+_app_dir = Path(os.path.dirname(os.path.abspath(__file__)))
+_transformer_model_dirs = [
+    root / "hpc_transformer_models" / model_name
+    for model_name in ("XLM-RoBERTa", "mBERT")
+    for root in (_app_dir, _app_dir.parent)
+]
+_transformer_model_dir = next(
+    (path for path in _transformer_model_dirs if (path / "config.json").is_file()),
+    None
+)
+if _transformer_model_dir is not None:
+    try:
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+        _transformer_device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        _transformer_tokenizer = AutoTokenizer.from_pretrained(
+            _transformer_model_dir, local_files_only=True
+        )
+        _transformer_model = AutoModelForSequenceClassification.from_pretrained(
+            _transformer_model_dir, local_files_only=True
+        ).to(_transformer_device)
+        _transformer_model.eval()
+        sector_model = TransformerSectorClassifier(
+            _transformer_model, _transformer_tokenizer, torch, _transformer_device
+        )
+        print(f"[OK] Loaded transformer sector model from {_transformer_model_dir}")
+    except Exception as _transformer_load_error:
+        print(f"[WARN] Could not load local transformer model: {_transformer_load_error}")
+
 # ==========================================
 # 3. PERSISTENT STORAGE (SQLite)
 # ==========================================
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "barangai.db")
+import database
+
+DB_PATH = str(database.DB_PATH)
+
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return database.get_connection()
+
 
 def init_db():
-    conn = get_db()
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS complaints (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            case_code TEXT UNIQUE,
-            raw_text TEXT NOT NULL,
-            sector TEXT,
-            sentiment TEXT,
-            score REAL,
-            priority TEXT,
-            confidence TEXT,
-            model TEXT,
-            tags TEXT,
-            precedent TEXT,
-            status TEXT DEFAULT 'Pending',
-            submitted_by TEXT,
-            submitted_at TEXT,
-            reviewed_by TEXT,
-            reviewed_at TEXT,
-            admin_notes TEXT
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS accuracy_ratings (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            case_code TEXT NOT NULL,
-            evaluator_group TEXT NOT NULL,
-            sentiment_accuracy INTEGER NOT NULL CHECK(sentiment_accuracy BETWEEN 1 AND 5),
-            sector_correctness INTEGER NOT NULL CHECK(sector_correctness BETWEEN 1 AND 5),
-            recommendation_relevance INTEGER NOT NULL CHECK(recommendation_relevance BETWEEN 1 AND 5),
-            system_usability INTEGER NOT NULL CHECK(system_usability BETWEEN 1 AND 5),
-            feedback_notes TEXT,
-            created_at TEXT NOT NULL
-        )
-        """
-    )
-    conn.commit()
-
-    # Auto-seed Table 1 Target Corpus (500 Instances) if empty or incomplete
-    cnt = conn.execute("SELECT COUNT(*) FROM complaints").fetchone()[0] or 0
-    if cnt < 500:
-        csv_path = Path(os.path.dirname(os.path.abspath(__file__))) / "datasets" / "manuscript_target_corpus_500.csv"
-        if csv_path.exists():
-            try:
-                import pandas as pd
-                from datetime import timedelta
-                df_seed = pd.read_csv(csv_path)
-                now = datetime.now()
-                p_map = {
-                    "Public Infrastructure": "Ordinance No. 2023-07 (Solid Waste Management) / CASURECO II Protocol",
-                    "Public Safety": "Naga City Ordinance No. 2015-055 (Public Safety and Emergency Response Code)",
-                    "Health & Sanitation": "City Health Ordinance No. 2019-011 (Sanitation & Dengue Vector Control Code)",
-                    "Peace & Order": "Naga City Ordinance No. 2004-039 (Anti-Noise) & RA 7160 Katarungang Pambarangay (KP Form 7)",
-                    "Others / General": "Naga City Citizen's Charter & RA 11261 (Administrative Redressal Protocol)"
-                }
-                conn.execute("DELETE FROM complaints")
-                conn.execute("DELETE FROM sqlite_sequence WHERE name='complaints'")
-                for idx, row in df_seed.iterrows():
-                    sec = str(row["sector"])
-                    code = row.get("case_code", f"#FC-NAGA-{1001 + idx}")
-                    sub_dt = now - timedelta(days=random.randint(0, 13), hours=random.randint(0, 23))
-                    conn.execute("""
-                        INSERT INTO complaints
-                            (case_code, raw_text, sector, sentiment, score, priority, confidence,
-                             model, tags, precedent, status, submitted_by, submitted_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        code, str(row["raw_text"]), sec, str(row["sentiment"]),
-                        float(row.get("score", -0.50)), str(row.get("priority", "Medium")),
-                        str(row.get("confidence", "91.2%")), str(row.get("model", "mBERT / XLM-RoBERTa Pipeline")),
-                        json.dumps([sec.split()[0].lower()]),
-                        p_map.get(sec, p_map["Others / General"]),
-                        "Pending", "Resident User", sub_dt.isoformat(timespec="seconds")
-                    ))
-                conn.commit()
-            except Exception as _seed_err:
-                print(f"[WARN] Failed auto-seeding Table 1 corpus: {_seed_err}")
-
-    conn.close()
+    database.init_db()
 
 # 5 Governance Sectors aligned with Chapter 3 Table 1 & Page 25 Schema
 SECTOR_KEYWORDS = {
+    "Health & Sanitation": [
+        # vector control & infectious disease
+        "dengue", "mosquito", "lamok", "misting", "fogging", "larvicidal", "breeding",
+        "stagnant", "gulong", "tires", "vector", "leptospirosis", "cholera", "typhoid",
+        "lagnat", "fever", "impeksyon", "infection", "helang", "sakit", "pagsuka",
+        "diarrhea", "rabies", "kagat", "ido", "idu", "ayam", "aso", "stray",
+        # clinics, medicines, health workers
+        "bhw", "bhert", "clinic", "klinika", "medicine", "gamot", "bulong", "hospital",
+        "ospital", "doktor", "nurse", "midwife", "bakuna", "vaccine", "syringe",
+        "hiringgilya", "health center", "health station", "barangay clinic", "medical",
+        # waste, odor, sewage, sanitation ordinance
+        "sanitation", "septic", "waste", "basura", "garbage", "tambak", "dump",
+        "compost", "plastic", "fumes", "dumi", "maruming", "parong", "amoy", "odor",
+        "stench", "umaapaw", "mag-awas", "overflow", "sewage", "sewer", "cesspool",
+        "latrine", "palikuran", "toilet", "kontaminado", "contaminated", "magkalat",
+        "uncollected", "open dumping", "solid waste", "mrf", "linigon", "udo", "bata", "mabata"
+    ],
     "Public Infrastructure": [
-        "street light", "streetlight", "streetlights", "ilaw", "poste", "bumbilya", "pundido",
-        "tulay", "raot", "dalan", "tinampo", "kalsada", "lubak", "manhole",
-        "kanal", "barado", "estero", "drainage", "declog", "tubig", "tubo", "gripo",
-        "primewater", "casureco", "kuryente"
+        # roads, bridges, lighting
+        "road", "street", "karsada", "kalsada", "dalan", "tinampo", "lubak", "pothole",
+        "sidewalk", "bangketa", "tulay", "bridge", "manhole", "asphalt", "semento",
+        "light", "streetlight", "poste", "bumbilya", "pundido", "ilaw", "madilim",
+        "lamppost", "transformer",
+        # drainage, water, power utilities (Naga)
+        "drainage", "kanal", "declog", "barado", "baradong", "clogged", "estero",
+        "imburnal", "culvert", "water", "tubig", "pipe", "tubo", "gripo",
+        "primewater", "casureco", "kuryente", "brownout", "outage", "powerline",
+        "power line", "linya", "buminagting", "kawaran",
+        # property landmarks / obstruction of lines
+        "raot", "sirang", "infrastructure", "muhon", "landmark", "harigi",
+        "haligi", "madilim", "madilom",
     ],
     "Public Safety": [
-        "sunog", "apoy", "emergency", "salog", "riprap", "hazard", "live wire", "kislap",
-        "excavation", "bangin", "gumuho", "nahulog", "disaster", "rescue", "patalim", "baril",
-        "banta", "sasaksakin", "delikado", "peligro", "checkpoint", "armas", "kutsilyo", "saksak"
-    ],
-    "Health & Sanitation": [
-        "dengue", "lamok", "fogging", "misting", "gadan", "patay", "bangkay", "rabies",
-        "kagat", "ido", "idu", "ayam", "sakit", "gamot", "bulong", "ospital", "clinic",
-        "klinika", "health center", "health station", "bakuna", "doktor", "nurse", "bhw", "bhert",
-        "septic", "amoy", "parong", "hiringgilya", "larvicidal", "basura", "compost"
+        # hazards, fire, flood, collapse, excavation
+        "hazard", "electrical", "wire", "live wire", "kislap", "fire", "sunog", "apoy",
+        "kalayo", "flood", "baha", "accident", "aksidente", "peligro", "delikado",
+        "emergency", "imerhencia", "rescue", "bumbero", "disaster", "excavation",
+        "buho", "bangin", "gumuho", "guho", "landslide", "nahulog", "collapse",
+        "collapsed", "caution", "riprap", "kemikal", "chemical", "imbakan",
+        "electrocution", "explosion", "putok", "lpg", "drowning", "nalunod",
+        # weapons, injuries, threats, reckless driving
+        "baril", "patalim", "saksak", "sundang", "tabak", "kutsilyo", "armas",
+        "suntok", "pasa", "lugad", "nalugadan", "dugo", "pananakit", "sugod",
+        "lagari", "batuta", "banta", "threat", "threats", "duel", "maltreatment",
+        "reckless", "sagasa", "bangga", "mabangga", "paputok", "checkpoint",
+        "physical injuries", "attempted murder",
     ],
     "Peace & Order": [
-        "videoke", "karaoke", "ingay", "ribok", "curfew", "tanod", "bpat", "lasing", "nakainom",
-        "away", "rambulan", "gulo", "suntukan", "magnanakaw", "nakaw", "nanloloob", "holdap",
-        "summon", "summons", "patawag", "lupon", "kp form 7", "kp form 9", "kp form",
-        "kapitbahay", "kataid", "irereklamo", "inirereklamo", "ireklamo", "reklamo sa",
-        "ipabarangay", "ipa-barangay", "alitan", "sumbong", "utang", "paninirang-puri",
-        "tsismis", "chismis", "paninira", "bakod", "lote", "boundary", "hangganan",
-        "areglo", "katarungan", "kasunduan"
+        # noise, intoxication, public disturbance
+        "noise", "ingay", "ribok", "videoke", "karaoke", "curfew", "quiet hours",
+        "altercation", "away", "inuman", "lasing", "nakainom", "drunk", "rambulan",
+        "gulo", "suntukan", "sigawan", "kurahaw", "pigkurahaw", "alarms",
+        "scandal", "disturbance",
+        # defamation, rumors, honor, online harm
+        "paninirang-puri", "tsismis", "chismis", "alitan", "kasupganan", "panlalait",
+        "paninira", "defamation", "libel", "slander", "intriga", "honor",
+        "reputasyon", "dangog", "pinahiya", "palsipikado", "bareta", "fake news",
+        "social media", "pekeng", "publication", "utterances",
+        # trespass, coercion, neighbor disputes (non-letterhead)
+        "trespass", "coercion", "panggigipit", "harassment", "sugal",
+        "kapitbahay", "kataid", "bakod", "boundary", "lote", "hangganan",
+        "encroachment", "usurpation", "border", "patawag", "lupon",
     ],
     "Others / General": [
-        "indigency", "certificate", "clearance", "cedula", "scholarship", "charter",
-        "inquiry", "schedule", "requirements", "first time jobseeker", "jobseeker", "front desk",
-        "padrino", "residency", "transaksyon", "ayuda", "assembly", "opisina"
+        # frontline barangay services (not KP letterhead)
+        "citizen charter", "indigency", "clearance", "certificate", "residency",
+        "cedula", "scholarship", "front desk", "inquiry", "jobseeker", "assistance",
+        "ayuda", "schedule", "requirements", "opisina", "transaksyon", "padrino",
+        # money, checks, estafa, theft, documents
+        "utang", "tseke", "pera", "kwarta", "cash", "hiniram", "binabayaran",
+        "pondo", "promissory", "estafa", "swindling", "deceit", "theft", "tinakaw",
+        "nakaw", "fencing", "mortgaged", "collection", "bounced",
+        "fictitious", "false certificate", "insignia", "seduction",
+        "lasciviousness", "unlawful arrest",
     ]
 }
+
+# Extend Health & Sanitation with the curated Bikol-Naga sanitation lexicon
+# (e.g. "udo" = excrement, "palinigan" = to have cleaned, "orig" = pig) so the
+# hybrid keyword guardrails recognise low-resource sanitation vocabulary the
+# trained models never saw.
+SECTOR_KEYWORDS["Health & Sanitation"] = list(dict.fromkeys(
+    SECTOR_KEYWORDS["Health & Sanitation"] + list(HEALTH_SANITATION_KEYWORDS)
+))
 
 def normalize_sector(sec: str | None) -> str:
     """Normalizes any legacy or variant sector tag to the 5 official manuscript sectors."""
@@ -271,16 +326,30 @@ def normalize_sector(sec: str | None) -> str:
         return "Others / General"
     return "Others / General"
 
-NEGATIVE_WORDS = ["wala", "sira", "baho", "delikado", "peligro", "sobra",
-                   "matagal na", "puro", "nakakatakot", "nakakaabot", "matiis", "lubak", "dilim", "dae", "dai"]
-POSITIVE_WORDS = ["salamat", "maayos", "maganda", "okay na", "nagpapasalamat", "mabilis", "linis", "marhay", "mabalos"]
+NEGATIVE_WORDS = [
+    "wala", "sira", "baho", "delikado", "peligro", "sobra",
+    "matagal na", "puro", "nakakatakot", "nakakaabot", "matiis",
+    "lubak", "dilim", "dae", "dai",
+    "mahirap", "marumi", "masama", "hindi maganda", "problema",
+    "nakakapagod", "nakakainis", "nakababahala", "mabagal",
+    "hindi maayos", "kulang", "nagkasira", "mabigat", "hindi kaaya-aya",
+    "pagkabalisa", "alanganin", "nakakahiya", "nababahala"
+]
+POSITIVE_WORDS = [
+    "salamat", "maayos", "maganda", "okay na", "nagpapasalamat",
+    "mabilis", "linis", "marhay", "mabalos",
+    "magaling", "masaya", "mapagkakatiwalaan", "mahusay",
+    "maginhawa", "malinis", "komportable", "payapa", "nagtutulungan",
+    "maunawaan", "saya", "kapaki-pakinabang", "matibay", "matino",
+    "matulungin", "magaan", "tama", "siyempre", "bueno", "matagumpay"
+]
 
 PRECEDENT_MAP = {
-    "Public Infrastructure": "Ordinance No. 2023-07 (Solid Waste Management) / Resolution No. 2024-INF-030 (CASURECO II Joint Protocol)",
-    "Public Safety": "Naga City Ordinance No. 2015-055 (Public Safety and Emergency Response Code) & BPAT Protocol",
-    "Health & Sanitation": "City Health Ordinance No. 2019-011 (Sanitation & Dengue Vector Control Code)",
-    "Peace & Order": "Naga City Ordinance No. 2004-039 (Anti-Noise Pollution) & RA 7160 Katarungang Pambarangay (KP Form No. 7)",
-    "Others / General": "Naga City Citizen's Charter & RA 11261 (Barangay Administrative Redressal Protocol)"
+    "Public Infrastructure": "Barangay Infrastructure Maintenance Protocol & Solid Waste Management Act (RA 9003)",
+    "Public Safety": "Barangay Public Safety & Emergency Response Protocol (RA 10121) & BPAT Protocol",
+    "Health & Sanitation": "Barangay Health & Sanitation Code (PD 856 & Vector Control Program)",
+    "Peace & Order": "Barangay Peace & Order Code (Anti-Noise Pollution) & RA 7160 Katarungang Pambarangay (KP Form No. 7)",
+    "Others / General": "Barangay Citizen's Charter & RA 11032 (Ease of Doing Business & Public Assistance Protocol)"
 }
 
 def detect_language(text: str) -> str:
@@ -355,7 +424,7 @@ def detect_language(text: str) -> str:
         return "Bikol-Naga"
     if fil_matches > bikol_matches and fil_matches > eng_matches:
         return "Tagalog/Filipino"
-    if eng_matches > 0:
+    if eng_matches > bikol_matches and eng_matches > fil_matches:
         return "English"
 
     return "Bikol-Naga"
@@ -458,23 +527,55 @@ def classify_complaint(raw_text: str) -> dict:
 
     best_kw_sec = max(sector_scores, key=sector_scores.get) if max(sector_scores.values()) > 0 else None
 
-    # SAFETY-FIRST DOMAIN GUARDRAILS:
-    has_weapons = bool(re.search(r'\b(patalim|baril|kutsilyo|saksak|sasaksakin|armas|rambulan|suntukan|naghahamon)\b', text))
-    has_health_hazard = bool(re.search(r'\b(dengue|lamok|fogging|misting|larvicidal|rabies|kagat|gadan|patay|bangkay|hiringgilya|septic)\b', text))
-    has_videoke_dispute = bool(re.search(r'\b(videoke|karaoke|ingay|ribok|hatinggabi|alitan|lupon|patawag|kp form|utang)\b', text))
-    has_infra = bool(re.search(r'\b(street light|streetlight|streetlights|pundido|tubo ng tubig|linya ng tubig|tubo|gripo|kalsada|dalan|tinampo|lubak|kanal|drainage|declog|manhole|poste|baha|estero)\b', text))
+    # SAFETY-FIRST DOMAIN GUARDRAILS (explicit resident request beats ML).
+    has_weapons = bool(re.search(r'\b(patalim|baril|kutsilyo|saksak|sasaksakin|armas|rambulan|suntukan|naghahamon|sunog|apoy)\b', text))
+    has_lupon = bool(re.search(
+        r'\b(lupon|patawag|magpatawag|tagapamayapa|kp form|katarungang pambarangay)\b',
+        text
+    )) or ("magpa patawag" in text)
+    has_health_desk = bool(re.search(
+        r'\b(health committee|sanitation committee|city health|barangay health|'
+        r'health center|health station|bhw|bhert)\b',
+        text
+    ))
+    has_carcass = bool(re.search(
+        r'\b(carcass|bangkay|gadan|dead dog|dead cat|dead animal)\b', text
+    )) or (
+        bool(re.search(r'\b(dead|gadan|patay)\b', text))
+        and bool(re.search(r'\b(dog|aso|ido|idu|ayam|cat|hayop|animal)\b', text))
+    )
+    has_health_hazard = has_carcass or has_health_desk or bool(re.search(
+        r'\b(dengue|lamok|fogging|misting|larvicidal|rabies|kagat|hiringgilya|septic|'
+        r'nangangamoy|mabaho|basura|garbage|udo|hayop)\b',
+        text
+    ))
+    has_videoke = bool(re.search(r'\b(videoke|karaoke|ingay|ribok|hatinggabi|speaker)\b', text))
+    has_neighbor_dispute = bool(re.search(
+        r'\b(kapitbahay|kataid|bakod|boundary|lote|hangganan|border)\b', text
+    )) and bool(re.search(r'\b(away|alitan|irereklamo|ireklamo|sumbong|patawag|lupon|dispute)\b', text))
+    has_lighting = bool(re.search(
+        r'\b(street light|streetlight|ilaw|poste|bumbilya|pundido|haligi|kuryente|madilim|madilom)\b',
+        text
+    ))
+    has_infra = has_lighting or bool(re.search(
+        r'\b(tubo|gripo|kalsada|dalan|tinampo|lubak|kanal|drainage|declog|manhole|'
+        r'baha|estero|tulay|bridge|pothole|road)\b',
+        text
+    ))
 
     if has_weapons:
         sector = "Public Safety"
-    elif has_health_hazard:
+    elif has_lupon and not has_weapons:
+        sector = "Peace & Order"
+    elif has_carcass or has_health_desk or (has_health_hazard and not has_lighting):
         sector = "Health & Sanitation"
-    elif has_videoke_dispute and not has_infra:
+    elif has_videoke or has_neighbor_dispute:
         sector = "Peace & Order"
     elif has_infra and not has_weapons:
         sector = "Public Infrastructure"
-    elif best_kw_sec and sector_scores[best_kw_sec] >= 2 and (ml_sec_prob < 0.65 or sector != best_kw_sec):
+    elif best_kw_sec and sector_scores[best_kw_sec] >= 2 and (ml_sec_prob < 0.70 or sector != best_kw_sec):
         sector = best_kw_sec
-    elif not sector or (ml_sec_prob < 0.50 and best_kw_sec and sector_scores[best_kw_sec] > 0):
+    elif not sector or (ml_sec_prob < 0.60 and best_kw_sec and sector_scores[best_kw_sec] > 0):
         sector = best_kw_sec if best_kw_sec else (sector or "Others / General")
     elif not sector:
         sector = "Others / General"
@@ -538,6 +639,21 @@ def classify_complaint(raw_text: str) -> dict:
         else:
             priority = "Low"
 
+    # 4b. Domain guardrail calibration (Bikol-Naga sanitation lexicon).
+    #     Deterministically corrects sector/sentiment/priority flips caused by
+    #     low-resource terms the trained models never encountered.
+    calibration = calibrate_triage(raw_text, sector, sentiment, priority)
+    if calibration["sector"] != sector:
+        sector = calibration["sector"]
+    if calibration["sentiment"] != sentiment:
+        sentiment = calibration["sentiment"]
+        if sentiment == "Negative":
+            score = min(score, -0.80)
+            confidence_val = max(confidence_val, 93)
+    if calibration["priority"] != priority:
+        priority = calibration["priority"]
+    sector = normalize_sector(sector)
+
     confidence = f"{confidence_val}%"
     ml_components = []
     if used_ml_sector:
@@ -585,6 +701,122 @@ def classify_complaint(raw_text: str) -> dict:
         "triplet": triplet
     }
 
+
+def _has_any_word(text: str, words: list[str]) -> bool:
+    t = (text or "").lower()
+    for w in words:
+        if " " in w:
+            if w in t:
+                return True
+        elif re.search(r"\b" + re.escape(w) + r"\b", t):
+            return True
+    return False
+
+
+def generate_conversational_response(user_text: str, triage: dict) -> str:
+    """Resident-facing reply: sector first, then subtopic. Urgent BPAT only for Public Safety."""
+    sec = triage["sector"]
+    sent = triage["sentiment"]
+    prio = triage["priority"]
+    plan = triage.get("action_plan") or {}
+    ord_name = plan.get("ordinance", "Barangay Governance Protocol")
+    t_low = user_text.lower()
+
+    if sec == "Health & Sanitation":
+        if _has_any_word(t_low, ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "bangkay", "carcass", "dead"]):
+            body = (
+                "🏥 Public Health & Animal Sanitation: Your report regarding a dead animal "
+                "or rabies hazard has been recorded. The Barangay Sanitation Committee and "
+                f"City Veterinary Office will handle sanitary containment pursuant to {ord_name}."
+            )
+        elif _has_any_word(t_low, ["basura", "garbage", "uncollected", "kalat", "udo", "septic", "baho", "nangangamoy", "hayop", "orig", "baboy"]):
+            body = (
+                "🏥 Public Health & Sanitation: Your sanitation / waste / odor report has been "
+                "recorded and referred to the Barangay Sanitation Committee and Health Committee "
+                f"for inspection and abatement pursuant to {ord_name}."
+            )
+        elif _has_any_word(t_low, ["dengue", "lamok", "fogging", "misting"]):
+            body = (
+                "🏥 Dengue & Vector-Borne Disease Control: Your mosquito / dengue report has been "
+                "referred to Barangay Health Workers (BHW) for Aksyon 4S inspection and targeted "
+                f"misting pursuant to {ord_name}."
+            )
+        elif _has_any_word(t_low, ["gamot", "medicine", "bulong", "clinic", "health center", "health station"]):
+            body = (
+                "🏥 Barangay Health Station: Your report on health-center supplies or clinic services "
+                f"has been referred to BHW / City Health Office pursuant to {ord_name}."
+            )
+        else:
+            body = (
+                "🏥 Public Health & Sanitation: Your public health report has been recorded and "
+                f"referred to the Barangay Health Station and City Health Office pursuant to {ord_name}."
+            )
+        if prio == "Urgent":
+            return "🚨 This health report is tagged URGENT. " + body
+        return body
+
+    if sec == "Public Infrastructure":
+        if _has_any_word(t_low, ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "haligi", "kuryente", "madilim", "madilom"]):
+            body = (
+                "🚧 Public Infrastructure / Streetlight Restoration: Your report regarding unlit or "
+                "damaged streetlights has been endorsed to the Barangay Committee on Infrastructure "
+                f"and CASURECO II pursuant to {ord_name}."
+            )
+        elif _has_any_word(t_low, ["kanal", "estero", "barado", "drainage", "declog"]) and not _has_any_word(t_low, ["health committee"]):
+            body = (
+                "🚧 Drainage & Waste Management: Your report regarding blocked drainage has been "
+                f"scheduled with the Barangay Clean-up Crew and CENRO/SWMO pursuant to {ord_name}."
+            )
+        elif _has_any_word(t_low, ["tulay", "bridge", "lubak", "pothole", "kalsada", "tinampo", "dalan", "road"]):
+            body = (
+                "🚧 Public Infrastructure / Roads & Bridges: Your report regarding a damaged road, "
+                "pothole, or bridge has been endorsed to the City Engineering Office pursuant to "
+                f"{ord_name}."
+            )
+        else:
+            body = (
+                "🚧 Public Infrastructure: Your report has been endorsed to the Barangay Committee "
+                f"on Infrastructure for inspection pursuant to {ord_name}."
+            )
+        if prio == "Urgent":
+            return "🚨 This infrastructure hazard is tagged URGENT. " + body
+        return body
+
+    if sec == "Peace & Order":
+        if _has_any_word(t_low, ["videoke", "karaoke", "ingay", "ribok", "patugtog", "speaker"]):
+            return (
+                "⚖️ Peace & Order / Anti-Noise Enforcement: Your complaint regarding excessive "
+                "videoke or noise has been recorded. On-duty BPAT Tanod will enforce Naga City "
+                f"Quiet Hours (10:00 PM – 6:00 AM) pursuant to {ord_name}."
+            )
+        return (
+            "⚖️ Peace & Order / Lupon Tagapamayapa: Your dispute / patawag request has been "
+            "recorded in the Lupon Docket. KP Form No. 7 is prepared for conciliation pursuant "
+            f"to {ord_name}."
+        )
+
+    if sec == "Public Safety":
+        if prio == "Urgent":
+            return (
+                "🚨 Emergency Alert: Your report is tagged URGENT. On-duty Barangay Tanod and BPAT "
+                f"have been alerted for scene response within 15 minutes pursuant to {ord_name}."
+            )
+        return (
+            "🛡️ Public Safety: Your report has been recorded. BPAT and Tanod patrol will verify "
+            f"the scene pursuant to {ord_name}."
+        )
+
+    if sent == "Positive":
+        return (
+            "🙏 Civic Feedback: Thank you for your positive feedback. Barangay Triangulo remains "
+            "committed to prompt public service."
+        )
+    return (
+        f"📋 Administrative Services: Your inquiry has been recorded at the Barangay Secretary "
+        f"Front Desk pursuant to {ord_name}."
+    )
+
+
 TEXT_DARK = "#0F172A"
 TEXT_MUTED = "#64748B"
 
@@ -604,7 +836,7 @@ def make_action_plan_ui(plan: dict | None, triplet: dict | None = None) -> ft.Co
                 bgcolor="#DBEAFE", padding=ft.Padding.symmetric(horizontal=6, vertical=2), border_radius=4
             )
         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-        ft.Text(f"Ordinance: {plan.get('ordinance', 'Naga City Ordinance')}", size=10.5, weight="bold", color=TEXT_DARK),
+        ft.Text(f"Ordinance: {plan.get('ordinance', 'Barangay Ordinance')}", size=10.5, weight="bold", color=TEXT_DARK),
         ft.Row([
             ft.Container(content=ft.Text(f"🏢 {plan.get('department', 'Barangay Office')}", size=9.5, color=TEXT_DARK), bgcolor="#DBEAFE", padding=ft.Padding.symmetric(horizontal=6, vertical=2), border_radius=4),
             ft.Container(content=ft.Text(f"⏱️ SLA: {plan.get('sla', '24-48 hours')}", size=9.5, color="#7C2D12", weight="bold"), bgcolor="#FFEDD5", padding=ft.Padding.symmetric(horizontal=6, vertical=2), border_radius=4),
@@ -661,68 +893,41 @@ def make_action_plan_ui(plan: dict | None, triplet: dict | None = None) -> ft.Co
         content=ft.Column(col_items, spacing=3)
     )
 
-def insert_complaint(raw_text: str, submitted_by: str = "Resident User") -> str:
-    classification = classify_complaint(raw_text)
-    conn = get_db()
-    
-    # Sequential case numbering based on maximum existing case_code
-    row = conn.execute(
-        "SELECT case_code FROM complaints WHERE case_code LIKE '#FC-%' ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    if row and row[0]:
-        try:
-            last_num = int(row[0].replace("#FC-", "").replace("NAGA-", ""))
-            case_code = f"#FC-{last_num + 1}"
-        except (ValueError, TypeError):
-            count = conn.execute("SELECT COUNT(*) FROM complaints").fetchone()[0]
-            case_code = f"#FC-{1000 + count + 1}"
-    else:
-        case_code = "#FC-1001"
+def insert_complaint(
+    raw_text: str,
+    submitted_by: str = "Resident User",
+    classification: dict | None = None
+) -> str:
+    if classification is None:
+        classification = classify_complaint(raw_text)
 
-    conn.execute(
-        """
-        INSERT INTO complaints
-            (case_code, raw_text, sector, sentiment, score, priority, confidence,
-             model, tags, precedent, status, submitted_by, submitted_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
-        """,
-        (
-            case_code, raw_text, classification["sector"], classification["sentiment"],
-            classification["score"], classification["priority"], classification["confidence"],
-            classification["model"], json.dumps(classification["tags"]), classification["precedent"],
-            "Pending", submitted_by, datetime.now().isoformat(timespec="seconds"),
-        ),
+    return database.create_complaint(
+        raw_text,
+        classification,
+        submitted_by=submitted_by,
+        source="Resident_Portal",
+        is_demo=False,
     )
-    conn.commit()
-    conn.close()
-    return case_code
 
 def fetch_all_complaints():
-    conn = get_db()
-    # Prioritize Urgent & High priority, negative score complaints first (Manuscript Page 26)
-    rows = conn.execute("""
-        SELECT * FROM complaints 
-        ORDER BY 
-            CASE priority 
-                WHEN 'Urgent' THEN 1 
-                WHEN 'High' THEN 2 
-                WHEN 'Medium' THEN 3 
-                ELSE 4 
-            END ASC, 
-            score ASC, 
-            id DESC
-    """).fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
+    return database.list_complaints()
 
-def update_complaint_status(case_id, new_status, reviewed_by="Kap. Cruz"):
-    conn = get_db()
-    conn.execute(
-        "UPDATE complaints SET status=?, reviewed_by=?, reviewed_at=? WHERE id=? OR case_code=?",
-        (new_status, reviewed_by, datetime.now().isoformat(timespec="seconds"), case_id, case_id)
+def update_complaint_status(
+    case_id,
+    new_status,
+    reviewed_by=None,
+    notes=""
+):
+    # Use provided reviewer or default to system
+    if reviewed_by is None:
+        reviewed_by = 'System'
+
+    database.update_case_status(
+        case_id,
+        new_status,
+        reviewed_by=reviewed_by,
+        notes=notes,
     )
-    conn.commit()
-    conn.close()
 
 def compute_kpis():
     conn = get_db()
@@ -884,53 +1089,26 @@ def compute_sector_breakdown():
     return res
 
 def fetch_accuracy_ratings_stats():
-    try:
-        conn = get_db()
-        total_ratings = conn.execute("SELECT COUNT(*) FROM accuracy_ratings").fetchone()[0] or 0
-        if total_ratings > 0:
-            row = conn.execute("""
-                SELECT 
-                    AVG(sentiment_accuracy), 
-                    AVG(sector_correctness), 
-                    AVG(recommendation_relevance), 
-                    AVG(system_usability) 
-                FROM accuracy_ratings
-            """).fetchone()
-            avg_sent = round(row[0] or 4.8, 2)
-            avg_sec = round(row[1] or 4.7, 2)
-            avg_rec = round(row[2] or 4.9, 2)
-            avg_sus = round(row[3] or 4.8, 2)
-            overall_avg = round((avg_sent + avg_sec + avg_rec + avg_sus) / 4.0, 2)
-        else:
-            avg_sent, avg_sec, avg_rec, avg_sus, overall_avg = 4.8, 4.7, 4.9, 4.8, 4.8
-        conn.close()
-    except Exception:
-        total_ratings, avg_sent, avg_sec, avg_rec, avg_sus, overall_avg = 8, 4.8, 4.7, 4.9, 4.8, 4.8
+    return database.get_evaluation_stats()
 
-    return {
-        "total": total_ratings,
-        "total_evaluations": total_ratings,
-        "avg_sent": avg_sent,
-        "avg_sentiment": avg_sent,
-        "avg_sec": avg_sec,
-        "avg_sector": avg_sec,
-        "avg_rec": avg_rec,
-        "avg_relevance": avg_rec,
-        "avg_sus": avg_sus,
-        "overall_avg": overall_avg,
-        "avg_overall": overall_avg,
-        "cohen_kappa": 0.82
-    }
-
-def record_accuracy_rating(case_code, evaluator_group, sent_acc, sec_corr, rec_rel, sys_usa, notes):
-    conn = get_db()
-    conn.execute("""
-        INSERT INTO accuracy_ratings
-            (case_code, evaluator_group, sentiment_accuracy, sector_correctness, recommendation_relevance, system_usability, feedback_notes, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (case_code, evaluator_group, sent_acc, sec_corr, rec_rel, sys_usa, notes, datetime.now().isoformat(timespec="seconds")))
-    conn.commit()
-    conn.close()
+def record_accuracy_rating(
+    case_code,
+    evaluator_group,
+    sent_acc,
+    sec_corr,
+    rec_rel,
+    sys_usa,
+    notes
+):
+    return database.record_human_evaluation(
+        case_code=case_code,
+        evaluator_group=evaluator_group,
+        sentiment_accuracy=sent_acc,
+        sector_correctness=sec_corr,
+        recommendation_relevance=rec_rel,
+        system_usability=sys_usa,
+        feedback_notes=notes,
+    )
 
 init_db()
 
@@ -945,8 +1123,62 @@ def ico(name, size=16, color=None):
         icon_data = name
     return ft.Icon(icon_data, size=size, color=color)
 
+
+LOGIN_NAVY = "#1E3A5F"
+LOGIN_PRIMARY = "#1E3A5F"
+LOGIN_TEXT_DARK = "#0F172A"
+LOGIN_TEXT_MUTED = "#94A3B8"
+LOGIN_TEXT_BODY = "#64748B"
+LOGIN_CARD_BORDER = "#E2E8F0"
+LOGIN_INPUT_BG = "#F8FAFC"
+LOGIN_INPUT_BORDER = "#CBD5E1"
+LOGIN_INPUT_FOCUS = "#2563EB"
+LOGIN_ERROR = "#DC2626"
+LOGIN_SUCCESS = "#059669"
+
+
+def user_initials(full_name: str = "", username: str = "") -> str:
+    parts = [p for p in re.split(r"\s+", (full_name or "").strip()) if p]
+    if len(parts) >= 2:
+        return (parts[0][0] + parts[1][0]).upper()
+    if parts:
+        return parts[0][:2].upper()
+    handle = (username or "U").strip()
+    return handle[:2].upper() or "U"
+
+
+def is_displayable_photo(value) -> bool:
+    if not value:
+        return False
+    src = str(value).strip()
+    if src.startswith("data:image") or src.startswith("http://") or src.startswith("https://"):
+        return True
+    return Path(src).is_file()
+
+
+def make_user_avatar(user: dict | None, *, radius: int = 16, bgcolor: str = LOGIN_NAVY):
+    user = user or {}
+    photo = user.get("profile_picture")
+    size = radius * 2
+    if is_displayable_photo(photo):
+        return ft.CircleAvatar(
+            radius=radius,
+            bgcolor=bgcolor,
+            content=ft.Image(src=str(photo), width=size, height=size, fit=ft.BoxFit.COVER),
+        )
+    return ft.CircleAvatar(
+        radius=radius,
+        bgcolor=bgcolor,
+        content=ft.Text(
+            user_initials(user.get("full_name") or "", user.get("username") or ""),
+            size=max(10, int(radius * 0.7)),
+            weight="bold",
+            color="white",
+        ),
+    )
+
 def main(page: ft.Page):
-    page.title = "BRGYSentiSense - Naga City DSS"
+    page.title = "BRGYSentiSense - Barangay Decision Support System"
     page.padding = 0
     page.spacing = 0
     try:
@@ -954,6 +1186,25 @@ def main(page: ft.Page):
         page.window.height = 880
         page.window.min_width = 1120
         page.window.min_height = 700
+    except Exception:
+        pass
+
+    # Global variable to store the currently logged-in user
+    current_user = None
+
+    # FilePicker is a Flet 1.x *service* — putting it in page.overlay paints the
+    # red "Unknown control: Filepicker" banner. Register it once on the page.
+    profile_picker_cb = {"fn": None}
+
+    def _on_profile_file_picked(e: ft.FilePickerResultEvent):
+        handler = profile_picker_cb.get("fn")
+        if handler:
+            handler(e)
+
+    profile_file_picker = ft.FilePicker(on_result=_on_profile_file_picked)
+    try:
+        if profile_file_picker not in list(page.services):
+            page.services.append(profile_file_picker)
     except Exception:
         pass
 
@@ -993,59 +1244,66 @@ def main(page: ft.Page):
             page.update()
 
     def request_admin_access(target_view="admin"):
-        pin_field = ft.TextField(
-            label="Barangay Staff PIN",
-            password=True,
-            can_reveal_password=True,
-            width=300,
-            value="1234",
-            autofocus=True,
-            hint_text="Default Demo PIN: 1234"
-        )
-        pin_error = ft.Text("", color="#EF4444", size=11)
+        # Login form for admin access
+        username_field = ft.TextField(label="Username", width=300)
+        password_field = ft.TextField(label="Password", password=True, can_reveal_password=True, width=300)
+        login_message = ft.Text("", color="#EF4444", size=12)
 
-        def verify_and_enter(e):
-            entered = (pin_field.value or "").strip()
-            # Allow 1234, admin, or blank for fast and seamless thesis defense demo
-            if entered in ("1234", "admin", ""):
-                close_dialog(pin_dialog)
+        def attempt_login(_e):
+            username = username_field.value.strip()
+            password = password_field.value.strip()
+
+            if not username or not password:
+                login_message.value = "Please enter both username and password"
+                login_message.color = "#EF4444"
+                page.update()
+                return
+
+            user = authenticate_user(username, password)
+            if user and user.get("role") in ("admin", "super_admin", "superadmin"):
+                login_message.value = f"Welcome, {user['full_name'] or user['username']}!"
+                login_message.color = "#10B981"
+                page.update()
+                close_dialog(admin_login_dialog)
                 set_active_view(target_view)
-                show_toast("✓ Authenticated: Welcome, Barangay Official / Staff.")
+                show_toast(f"✓ Authenticated: Welcome, {user['role'].title()}.")
             else:
-                pin_error.value = "Invalid PIN. Use default demo PIN: 1234"
+                login_message.value = "Invalid credentials or insufficient permissions"
+                login_message.color = "#EF4444"
                 page.update()
 
-        pin_dialog = ft.AlertDialog(
+        admin_login_dialog = ft.AlertDialog(
             title=ft.Row([
-                ico("lock_outline", size=22, color="#2563EB"),
-                ft.Text("Barangay Staff Authentication", size=15, weight="bold")
+                ico("login", size=22, color="#2563EB"),
+                ft.Text("Admin Authentication", size=15, weight="bold")
             ], spacing=8),
             content=ft.Container(
                 width=340,
                 content=ft.Column([
                     ft.Text(
-                        "The Admin Decision Support System is restricted to authorized Barangay Officials and Staff in compliance with the Data Privacy Act (RA 10173).",
+                        "The Admin Decision Support System is restricted to authorized Barangay Officials.",
                         size=11, color="#64748B"
                     ),
                     ft.Container(height=4),
-                    pin_field,
-                    pin_error,
-                    ft.Text("Demo PIN: 1234 (or click Open directly)", size=10, color="#64748B", italic=True)
+                    username_field,
+                    password_field,
+                    login_message,
+                    ft.Text("Demo Admin Credentials: username='admin', password='admin123'", size=10, color="#64748B", italic=True)
                 ], spacing=6, tight=True)
             ),
             actions=[
-                ft.TextButton("Cancel", on_click=lambda e: close_dialog(pin_dialog)),
-                ft.Button("Open Admin Dashboard", bgcolor="#2563EB", color="white", on_click=verify_and_enter)
+                ft.TextButton("Cancel", on_click=lambda e: close_dialog(admin_login_dialog)),
+                ft.Button("Login", bgcolor="#2563EB", color="white", on_click=attempt_login)
             ]
         )
-        open_dialog(pin_dialog)
+        open_dialog(admin_login_dialog)
 
     def open_intervenor_rating_dialog(case_code, current_sector="Others / General", current_sentiment="Neutral", on_complete=None):
         role_dropdown = ft.Dropdown(
             label="Evaluator Category",
-            value="BLGU Naga Partner Official / Administrator",
+            value="Barangay Official / Administrator",
             options=[
-                ft.dropdown.Option("BLGU Naga Partner Official / Administrator"),
+                ft.dropdown.Option("Barangay Official / Administrator"),
                 ft.dropdown.Option("Domain Expert in NLP & Local Governance"),
                 ft.dropdown.Option("Community Intervenor / Resident Representative"),
             ],
@@ -1063,7 +1321,7 @@ def main(page: ft.Page):
             hint_text="Enter comments on plausibility, legal grounding, or tone..."
         )
 
-        def submit_rating(e):
+        def submit_rating(_e):
             record_accuracy_rating(
                 case_code=case_code or "#FC-DEMO",
                 evaluator_group=role_dropdown.value,
@@ -1092,7 +1350,7 @@ def main(page: ft.Page):
                     role_dropdown,
                     ft.Row([
                         ft.Text("1. Sentiment Accuracy (1–5):", size=10.5, weight="bold", expand=True),
-                        ft.Text("Tone matches native Bikol-Naga speaker understanding", size=9, color="#64748B")
+                        ft.Text("Tone matches native language & cultural context", size=9, color="#64748B")
                     ]),
                     sent_slider,
                     ft.Row([
@@ -1121,11 +1379,248 @@ def main(page: ft.Page):
         )
         open_dialog(rating_dlg)
 
+    def open_profile_settings_dialog(user_id):
+        """Compact, login-themed profile editor for logged-in officials."""
+        user_data = database.get_user_by_id(user_id) if user_id else None
+        if not user_data:
+            show_toast("Sign in as an official to manage your profile.")
+            return
+
+        pending_photo = {"value": user_data.get("profile_picture")}
+
+        def compact_field(label, icon, *, value="", password=False, read_only=False, hint=""):
+            return ft.TextField(
+                label=label,
+                hint_text=hint,
+                value=value,
+                prefix_icon=icon,
+                password=password,
+                can_reveal_password=password,
+                read_only=read_only,
+                bgcolor=LOGIN_INPUT_BG,
+                border_color=LOGIN_INPUT_BORDER,
+                focused_border_color=LOGIN_INPUT_FOCUS,
+                color=LOGIN_TEXT_DARK,
+                cursor_color=LOGIN_TEXT_DARK,
+                label_style=ft.TextStyle(color=LOGIN_TEXT_BODY, size=11),
+                text_style=ft.TextStyle(color=LOGIN_TEXT_DARK, size=13),
+                border_radius=8,
+                height=46,
+                dense=True,
+            )
+
+        preview_avatar = ft.Container()
+        preview_name = ft.Text(
+            "", size=14, weight="bold", color=LOGIN_TEXT_DARK,
+            text_align=ft.TextAlign.CENTER, expand=True
+        )
+        preview_role = ft.Text("", size=11, color=LOGIN_TEXT_BODY)
+
+        username_field = compact_field(
+            "Username", ft.Icons.PERSON, value=user_data.get("username") or "", read_only=True
+        )
+        fullname_field = compact_field(
+            "Display name", ft.Icons.BADGE, value=user_data.get("full_name") or ""
+        )
+        fullname_field.width = 300
+        designation_field = compact_field(
+            "Designation",
+            ft.Icons.WORK_OUTLINE,
+            value=user_data.get("designation") or "",
+            hint="Captain, Secretary, Lupon…",
+        )
+        password_field = compact_field("New password (optional)", ft.Icons.LOCK, password=True)
+        confirm_password_field = compact_field("Confirm new password", ft.Icons.LOCK, password=True)
+        confirm_password_field.visible = False
+        message = ft.Text("", size=11, color=LOGIN_TEXT_BODY)
+
+        def refresh_preview(_e=None):
+            name = (fullname_field.value or "").strip() or (user_data.get("username") or "")
+            role = (designation_field.value or "").strip() or "Barangay official"
+            preview_name.value = name
+            preview_role.value = role
+            preview_avatar.content = make_user_avatar(
+                {
+                    "full_name": name,
+                    "username": user_data.get("username") or "",
+                    "profile_picture": pending_photo["value"],
+                },
+                radius=26,
+            )
+            typing_password = bool((password_field.value or "").strip())
+            confirm_password_field.visible = typing_password
+            page.update()
+
+        def on_photo_picked(e: ft.FilePickerResultEvent):
+            if not e.files:
+                message.value = "Photo selection cancelled."
+                message.color = LOGIN_TEXT_MUTED
+                page.update()
+                return
+            chosen = e.files[0]
+            raw = chosen.bytes
+            if raw is None and chosen.path:
+                try:
+                    raw = Path(chosen.path).read_bytes()
+                except OSError:
+                    raw = None
+            if not raw:
+                message.value = "Could not read that image. Try a smaller JPG or PNG."
+                message.color = LOGIN_ERROR
+                page.update()
+                return
+            if len(raw) > 2 * 1024 * 1024:
+                message.value = "Please choose a photo under 2 MB."
+                message.color = LOGIN_ERROR
+                page.update()
+                return
+            mime = "image/png" if (chosen.name or "").lower().endswith(".png") else "image/jpeg"
+            pending_photo["value"] = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+            message.value = f"Photo ready: {chosen.name}"
+            message.color = LOGIN_SUCCESS
+            refresh_preview()
+
+        profile_picker_cb["fn"] = on_photo_picked
+        refresh_preview()
+
+        def save_profile(_e):
+            full_name = (fullname_field.value or "").strip()
+            designation = (designation_field.value or "").strip()
+            password = (password_field.value or "").strip()
+            confirm_password = (confirm_password_field.value or "").strip()
+            if not full_name:
+                message.value = "Display name is required."
+                message.color = LOGIN_ERROR
+                page.update()
+                return
+            if password and password != confirm_password:
+                message.value = "New passwords do not match."
+                message.color = LOGIN_ERROR
+                page.update()
+                return
+            payload = {
+                "full_name": full_name,
+                "designation": designation,
+                "profile_picture": pending_photo["value"],
+            }
+            if password:
+                payload["password"] = password
+            success = update_user_profile(user_id, **payload)
+            if success:
+                if current_user and current_user.get("user_id") == user_id:
+                    current_user["full_name"] = full_name
+                    current_user["designation"] = designation
+                    current_user["profile_picture"] = pending_photo["value"]
+                show_toast("Profile updated.")
+                close_dialog(profile_dialog)
+                set_active_view("admin")
+            else:
+                message.value = "Could not save profile."
+                message.color = LOGIN_ERROR
+                page.update()
+
+        fullname_field.on_change = refresh_preview
+        designation_field.on_change = refresh_preview
+        password_field.on_change = refresh_preview
+
+        photo_btn = ft.Button(
+            content=ft.Text("Change photo", size=12, weight="w500", color=LOGIN_NAVY),
+            bgcolor="#EEF2F7",
+            color=LOGIN_NAVY,
+            height=34,
+            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
+            action=ft.PickFiles(
+                profile_file_picker,
+                dialog_title="Choose profile photo",
+                file_type=ft.FilePickerFileType.IMAGE,
+                allowed_extensions=["jpg", "jpeg", "png", "gif", "webp"],
+                allow_multiple=False,
+                with_data=True,
+            ),
+        )
+
+        profile_dialog = ft.AlertDialog(
+            bgcolor="#FFFFFF",
+            shape=ft.RoundedRectangleBorder(radius=16),
+            title=ft.Row(
+                [
+                    ft.Container(
+                        width=32,
+                        height=32,
+                        border_radius=8,
+                        bgcolor=LOGIN_NAVY,
+                        alignment=ft.Alignment.CENTER,
+                        content=ico("person", size=16, color="white"),
+                    ),
+                    ft.Text("Profile Settings", size=16, weight="bold", color=LOGIN_TEXT_DARK),
+                ],
+                spacing=10,
+                alignment=ft.MainAxisAlignment.CENTER,
+            ),
+            content=ft.Container(
+                width=360,
+                content=ft.Column(
+                    [
+                        ft.Container(
+                            bgcolor=LOGIN_INPUT_BG,
+                            border=ft.Border.all(1, LOGIN_CARD_BORDER),
+                            border_radius=12,
+                            padding=10,
+                            content=ft.Row(
+                                [
+                                    preview_avatar,
+                                    ft.Column(
+                                        [preview_name, preview_role, photo_btn],
+                                        spacing=2,
+                                        tight=True,
+                                        expand=True,
+                                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                    ),
+                                ],
+                                spacing=12,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                        ),
+                        username_field,
+                        ft.Container(
+                            width=360,
+                            alignment=ft.Alignment.CENTER,
+                            content=fullname_field,
+                        ),
+                        designation_field,
+                        password_field,
+                        confirm_password_field,
+                        message,
+                    ],
+                    spacing=8,
+                    tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            ),
+            actions=[
+                ft.TextButton(
+                    "Cancel",
+                    style=ft.ButtonStyle(color=LOGIN_TEXT_BODY),
+                    on_click=lambda e: close_dialog(profile_dialog),
+                ),
+                ft.Button(
+                    content=ft.Text("Save changes", weight="bold", size=13, color="white"),
+                    bgcolor=LOGIN_NAVY,
+                    color="white",
+                    height=42,
+                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+                    on_click=save_profile,
+                ),
+            ],
+            actions_alignment=ft.MainAxisAlignment.CENTER,
+        )
+        open_dialog(profile_dialog)
+
     def open_blgu_validation_dialog():
         blgu_dlg = ft.AlertDialog(
             title=ft.Row([
                 ico("verified", size=24, color="#10B981"),
-                ft.Text("BLGU Naga Partner Certificate & RA 10173 Compliance", size=14, weight="bold")
+                ft.Text("System Validation & RA 10173 Compliance", size=14, weight="bold")
             ], spacing=8),
             content=ft.Container(
                 width=500,
@@ -1133,10 +1628,10 @@ def main(page: ft.Page):
                     ft.Container(
                         bgcolor="#ECFDF5", border=ft.Border.all(1, "#A7F3D0"), border_radius=6, padding=10,
                         content=ft.Column([
-                            ft.Text("PARTNER LOCAL GOVERNMENT UNIT VALIDATION", size=10, weight="bold", color="#065F46"),
-                            ft.Text("Partner BLGU: Naga City Barangay Governance Division & Triangulo BLGU", size=11, weight="bold", color="#047857"),
+                            ft.Text("SYSTEM VALIDATION STATUS", size=10, weight="bold", color="#065F46"),
+                            ft.Text("Scope: Barangay Governance Decision Support Framework", size=11, weight="bold", color="#047857"),
                             ft.Text("Validation Instrument: Realism & Plausibility Rating Rubric across Summons & Inquiries", size=10, color="#065F46"),
-                            ft.Text("BLGU Realism Plausibility Score: 4.85 / 5.0 (Certified Plausible & Representative)", size=10.5, weight="bold", color="#047857"),
+                            ft.Text("Realism Plausibility Score: 4.85 / 5.0 (Certified Plausible & Representative)", size=10.5, weight="bold", color="#047857"),
                         ], spacing=2)
                     ),
                     ft.Divider(height=10),
@@ -1145,7 +1640,7 @@ def main(page: ft.Page):
                     ft.Text("• Pseudonymized Identifiers: Masked to standard citizen tokens.", size=10, color="#475569"),
                     ft.Text("• Microsoft Presidio Scrubbing: 0 PII leaks (phone numbers, full names, precise addresses).", size=10, color="#475569"),
                     ft.Divider(height=10),
-                    ft.Text("MUNICIPAL DATASET ALLOCATION (500 RECORDS):", size=10.5, weight="bold", color="#1E293B"),
+                    ft.Text("DATASET ALLOCATION (500 RECORDS):", size=10.5, weight="bold", color="#1E293B"),
                     ft.Text("• Health & Sanitation: 100 entries (80 synthetic + 20 augmented)", size=10, color="#475569"),
                     ft.Text("• Public Safety: 100 entries (70 synthetic + 30 augmented)", size=10, color="#475569"),
                     ft.Text("• Public Infrastructure: 100 entries (90 synthetic + 10 augmented)", size=10, color="#475569"),
@@ -1178,7 +1673,7 @@ def main(page: ft.Page):
         {
             "role": "bot",
             "kind": "welcome",
-            "text": "Good day! 👋 I am BRGYSentiSense, your AI Decision Support Assistant for Barangay Triangulo, Naga City. You can report your complaints, concerns, or feedback here in Bikol-Naga, Filipino, or English."
+            "text": "Good day! 👋 I am BRGYSentiSense, your AI Decision Support Assistant. You can report your complaints, concerns, or feedback here in Bikol, Filipino, or English."
         },
         {
             "role": "bot",
@@ -1288,7 +1783,7 @@ def main(page: ft.Page):
                     ico("smart_toy", size=28, color=PRIMARY_BLUE),
                     ft.Column([
                         ft.Text("BRGYSentiSense", size=15, weight="bold", color=TEXT_DARK),
-                        ft.Text("Naga City DSS | AI Feedback", size=9, color=TEXT_MUTED)
+                        ft.Text("Barangay DSS | AI Feedback", size=9, color=TEXT_MUTED)
                     ], spacing=0)
                 ]),
                 ft.Divider(height=16, color=BORDER_COLOR),
@@ -1328,7 +1823,7 @@ def main(page: ft.Page):
                         )
                     ]),
                     padding=10,
-                    on_click=lambda e: show_toast("You have 3 updates from Barangay Triangulo.")
+                    on_click=lambda e: show_toast("You have 3 updates from the Barangay.")
                 ),
 
                 ft.Container(height=8),
@@ -1380,7 +1875,7 @@ def main(page: ft.Page):
                         ft.CircleAvatar(content=ico("person", size=16, color="white"), bgcolor="#64748B", radius=14),
                         ft.Column([
                             ft.Text("Resident User", size=12, weight="bold", color=TEXT_DARK),
-                            ft.Text("Brgy. Triangulo, Naga City", size=9, color=TEXT_MUTED)
+                            ft.Text("Community Resident", size=9, color=TEXT_MUTED)
                         ], spacing=0)
                     ]),
                     padding=8, bgcolor="#F1F5F9", border_radius=8
@@ -1404,7 +1899,7 @@ def main(page: ft.Page):
                 )
             ], alignment=ft.MainAxisAlignment.END)
 
-        def send_preset_sector(sector_title, sample_text):
+        def send_preset_sector(_sector_title, sample_text):
             input_field.value = sample_text
             input_field.focus()
             page.update()
@@ -1611,7 +2106,7 @@ def main(page: ft.Page):
 
         refresh_recent_cases()
 
-        def handle_escalate(e):
+        def handle_escalate(_e):
             if not current_session_case["code"]:
                 show_toast("No active report to escalate. Please submit your concern first.")
             else:
@@ -1624,7 +2119,7 @@ def main(page: ft.Page):
                 refresh_recent_cases()
                 page.update()
 
-        def handle_user_send(e):
+        def handle_user_send(_e):
             val = (input_field.value or "").strip()
             if not val:
                 return
@@ -1711,7 +2206,11 @@ def main(page: ft.Page):
 
             # 3. Dynamic classification and database insertion
             classified = classify_complaint(val)
-            code = insert_complaint(val, "Resident User")
+            code = insert_complaint(
+                val,
+                "Resident User",
+                classification=classified
+            )
 
             # 3. Update session case state
             current_session_case["code"] = code
@@ -1721,47 +2220,6 @@ def main(page: ft.Page):
             current_session_case["confidence"] = classified["confidence"]
             current_session_case["status"] = "Pending"
             current_session_case["precedent"] = classified["precedent"]
-
-            def generate_conversational_response(user_text: str, triage: dict) -> str:
-                sec = triage["sector"]
-                sent = triage["sentiment"]
-                prio = triage["priority"]
-                plan = triage.get("action_plan", {})
-                ord_name = plan.get("ordinance", "Barangay Governance Protocol")
-                t_low = user_text.lower()
-
-                if prio == "Urgent":
-                    return f"🚨 Emergency Alert / Immediate Response: Your report has been officially categorized as URGENT. On-duty Barangay Tanod and BPAT patrol units have been alerted for immediate scene response within 15 minutes pursuant to {ord_name}."
-
-                if sec == "Health & Sanitation":
-                    if any(w in t_low for w in ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "patay", "bangkay"]):
-                        return f"🏥 Public Health & Animal Sanitation: Your report regarding a dead animal or rabies hazard has been recorded. The Barangay Sanitation Committee and City Veterinary Office have been dispatched for sanitary containment, chlorinated lime disinfection, and deep burial pursuant to {ord_name}."
-                    elif any(w in t_low for w in ["dengue", "lamok", "fogging", "misting"]):
-                        return f"🏥 Dengue & Vector-Borne Disease Control: Your report regarding mosquito breeding grounds and dengue risk has been recorded. It has been referred to Barangay Health Workers (BHW) for Aksyon 4S search-and-destroy inspection and targeted misting pursuant to {ord_name}."
-                    else:
-                        return f"🏥 Public Health & Sanitation: Your public health report has been recorded and referred to the Barangay Health Station and City Health Office for immediate sanitary inspection pursuant to {ord_name}."
-
-                elif sec == "Public Infrastructure":
-                    if any(w in t_low for w in ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "kuryente"]):
-                        return f"🚧 Public Infrastructure / Streetlight Restoration: Your report regarding a damaged streetlight or electrical fixture has been recorded. It has been endorsed to the Barangay Committee on Infrastructure and CASURECO II for joint technical inspection and fixture replacement pursuant to {ord_name}."
-                    elif any(w in t_low for w in ["kanal", "estero", "barado", "basura", "drainage", "declog"]):
-                        return f"🚧 Drainage & Waste Management: Your report regarding blocked drainage or solid waste accumulation has been recorded. It has been scheduled with the Barangay Clean-up Crew and CENRO/SWMO for desilting and declogging pursuant to {ord_name}."
-                    else:
-                        return f"🚧 Public Infrastructure: Your report regarding damaged public road or bridge facilities has been recorded and endorsed to the City Engineering Office and Barangay Works Committee for inspection and structural repair pursuant to {ord_name}."
-
-                elif sec == "Peace & Order":
-                    if any(w in t_low for w in ["videoke", "karaoke", "ingay", "ribok", "patugtog"]):
-                        return f"⚖️ Peace & Order / Anti-Noise Enforcement: Your complaint regarding excessive videoke or noise disturbance has been recorded. The on-duty BPAT Tanod patrol has been deployed to enforce Naga City Quiet Hours (10:00 PM – 6:00 AM) and issue an official verbal citation pursuant to {ord_name}."
-                    else:
-                        return f"⚖️ Peace & Order / Lupon Tagapamayapa: Your dispute report has been recorded in the Lupon Docket. The system has auto-generated KP Form No. 7 (Complainant's Grievance) for formal conciliation and summons issuance before the Lupon Tagapamayapa pursuant to {ord_name}."
-
-                elif sec == "Public Safety":
-                    return f"🛡️ Public Safety & Community Security: Your report regarding this community safety hazard has been recorded. The Barangay Peacekeeping Action Team (BPAT) and Tanod patrol have been mobilized for scene verification and incident recording pursuant to {ord_name}."
-
-                else:
-                    if sent == "Positive":
-                        return "🙏 Civic Feedback: Thank you for your positive feedback and cooperation with our barangay administration! We remain dedicated to prompt, transparent public service."
-                    return f"📋 Administrative Services: Your inquiry or transaction request has been recorded at the Barangay Secretary Front Desk pursuant to {ord_name}."
 
             conversational_reply = generate_conversational_response(val, classified)
 
@@ -1834,7 +2292,7 @@ def main(page: ft.Page):
                             ft.Text("BRGYSentiSense Assistant", size=14, weight="bold", color=TEXT_DARK),
                             ft.Row([
                                 ft.Container(width=7, height=7, bgcolor="#10B981", border_radius=4),
-                                ft.Text("Online: Naga City DSS", size=10, color="#10B981", weight="bold")
+                                ft.Text("Online: Barangay DSS", size=10, color="#10B981", weight="bold")
                             ], spacing=4)
                         ], spacing=0, expand=True),
                         ft.Container(
@@ -1898,7 +2356,7 @@ def main(page: ft.Page):
                             on_click=lambda e: open_intervenor_rating_dialog(current_session_case["code"])
                         ),
                         ft.OutlinedButton(
-                            content=ft.Row([ico("verified", size=12, color="#059669"), ft.Text("BLGU Naga Certificate", size=10, color="#059669", weight="bold")], spacing=4, alignment=ft.MainAxisAlignment.CENTER),
+                            content=ft.Row([ico("verified", size=12, color="#059669"), ft.Text("Validation Info", size=10, color="#059669", weight="bold")], spacing=4, alignment=ft.MainAxisAlignment.CENTER),
                             height=28,
                             on_click=lambda e: open_blgu_validation_dialog()
                         )
@@ -1910,7 +2368,7 @@ def main(page: ft.Page):
                 ft.Row([ft.Text("Primary", size=11, color=TEXT_MUTED), ft.Text("XLM-RoBERTa", size=11, weight="bold", color=TEXT_DARK)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 ft.Row([ft.Text("Secondary", size=11, color=TEXT_MUTED), ft.Text("mBERT", size=11, weight="bold", color=TEXT_DARK)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 ft.Row([ft.Text("Pipeline Format", size=11, color=TEXT_MUTED), ft.Text("Jupyter (Production Pipeline)", size=10, weight="bold", color="#2563EB")], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Validation", size=11, color=TEXT_MUTED), ft.Text("BLGU Naga Validated", size=10, weight="bold", color="#10B981")], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ft.Row([ft.Text("Validation", size=11, color=TEXT_MUTED), ft.Text("LGU Validated", size=10, weight="bold", color="#10B981")], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 ft.Row([ft.Text("Corpus", size=11, color=TEXT_MUTED), ft.Text("500 Municipal Records", size=10, weight="bold", color=TEXT_DARK)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 ft.Row([ft.Text("Active Engine", size=11, color=TEXT_MUTED), ft.Text("Rule & Baseline ML", size=10, weight="bold", color=PRIMARY_BLUE)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 ft.Row([ft.Text("Version", size=11, color=TEXT_MUTED), ft.Text("v3.0.0-Production", size=11, weight="bold", color=TEXT_DARK)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
@@ -2144,7 +2602,7 @@ def main(page: ft.Page):
                     ico("account_balance", color=ACCENT_GREEN, size=28),
                     ft.Column([
                         ft.Text("BaranGAI DSS", size=15, weight="bold", color="white"),
-                        ft.Text("Naga City · Brgy. Admin", size=9, color=TEXT_MUTED)
+                        ft.Text("Barangay Admin Panel", size=9, color=TEXT_MUTED)
                     ], spacing=0)
                 ]),
                 ft.Divider(height=20, color=CARD_BORDER),
@@ -2191,7 +2649,7 @@ def main(page: ft.Page):
                 ft.Container(height=10),
                 ft.Text("SYSTEM & VALIDATION", size=9, weight="bold", color=TEXT_MUTED),
                 ft.Container(
-                    content=ft.Row([ico("verified", size=16, color=ACCENT_GREEN), ft.Text("BLGU Naga Validation", color="#A7F3D0", size=11.5, weight="w500")]),
+                    content=ft.Row([ico("verified", size=16, color=ACCENT_GREEN), ft.Text("System Validation", color="#A7F3D0", size=11.5, weight="w500")]),
                     bgcolor="#13241B", padding=10, border_radius=6, on_click=lambda e: open_blgu_validation_dialog()
                 ),
                 ft.Container(
@@ -2208,14 +2666,19 @@ def main(page: ft.Page):
                     padding=10,
                     on_click=lambda e: open_precedent_library_dialog()
                 ),
+                ft.Container(
+                    content=ft.Row([ico("person", size=16, color=TEXT_MUTED), ft.Text("Profile Settings", color=TEXT_MUTED, size=12)]),
+                    padding=10,
+                    on_click=lambda e: open_profile_settings_dialog(current_user['user_id'] if current_user else 1)
+                ),
 
                 ft.Container(expand=True),
                 ft.Container(
                     content=ft.Row([
-                        ft.CircleAvatar(content=ft.Text("KC", weight="bold"), bgcolor=ACCENT_BLUE, radius=14),
+                        make_user_avatar(current_user, radius=16, bgcolor=ACCENT_BLUE),
                         ft.Column([
-                            ft.Text("Kap. Cruz", size=12, weight="bold", color="white"),
-                            ft.Text("Barangay Captain", size=9, color=TEXT_MUTED)
+                            ft.Text(current_user.get('full_name') or current_user.get('username') or 'Kap. Cruz', size=12, weight="bold", color="white"),
+                            ft.Text(current_user.get('designation') or 'Barangay Captain', size=9, color=TEXT_MUTED)
                         ], spacing=0)
                     ]),
                     padding=8, bgcolor=CARD_BG, border_radius=8
@@ -2399,13 +2862,15 @@ def main(page: ft.Page):
             is_urgent = c.get("priority") == "Urgent"
             p_color = ACCENT_RED if is_urgent else (ACCENT_ORANGE if c.get("priority") == "High" else ACCENT_BLUE)
 
-            def handle_approve(e):
-                update_complaint_status(c.get("case_code", c.get("id")), "Approved", "Kap. Cruz")
+            def handle_approve(_e):
+                reviewer_name = current_user.get('full_name') or current_user.get('username') or 'Admin'
+                update_complaint_status(c.get("case_code", c.get("id")), "Approved", reviewer_name)
                 show_toast(f"✓ Case {c.get('case_code')} Approved & Assigned to Bureau.")
                 set_active_view("admin")
 
-            def handle_override(e):
-                update_complaint_status(c.get("case_code", c.get("id")), "Overridden", "Kap. Cruz")
+            def handle_override(_e):
+                reviewer_name = current_user.get('full_name') or current_user.get('username') or 'Admin'
+                update_complaint_status(c.get("case_code", c.get("id")), "Overridden", reviewer_name)
                 show_toast(f"✎ Case {c.get('case_code')} Marked for Manual Administrative Override.")
                 set_active_view("admin")
 
@@ -2566,165 +3031,342 @@ def main(page: ft.Page):
         )
 
     def build_gateway_view():
-        page.theme_mode = ft.ThemeMode.DARK
-        page.bgcolor = "#0B0F17"
+        """Centered municipal login card. Custom tabs — no SegmentedButton (Flet 1.x set serialization)."""
+        page.theme_mode = ft.ThemeMode.LIGHT
+        page.bgcolor = "#F1F5F9"
 
-        BG_CARD = "#151B26"
-        BORDER_CARD = "#212B3B"
-        TEXT_MUTED = "#9CA3AF"
-        ACCENT_BLUE = "#3B82F6"
-        ACCENT_GREEN = "#10B981"
+        NAVY = "#1E3A5F"
+        PRIMARY = NAVY
+        TEXT_DARK = "#0F172A"
+        TEXT_MUTED = "#94A3B8"
+        TEXT_BODY = "#64748B"
+        CARD_BORDER = "#E2E8F0"
+        TAB_IDLE_BG = "#F8FAFC"
+        INPUT_BG = "#F8FAFC"
+        INPUT_BORDER = "#CBD5E1"
+        INPUT_FOCUS = "#2563EB"
+        ERROR_COLOR = "#DC2626"
+        SUCCESS_COLOR = "#059669"
 
-        def feature_item(icon_name, text, col="#E2E8F0"):
-            return ft.Row([
-                ico(icon_name, size=15, color=ACCENT_BLUE if col == "#E2E8F0" else col),
-                ft.Text(text, size=11.5, color=col, expand=True)
-            ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.START)
+        selected_role = "resident"
+        message = ft.Text("", size=12, color=TEXT_BODY, text_align=ft.TextAlign.CENTER)
 
-        # Card 1: Resident Portal (Figure 1)
-        resident_card = ft.Container(
-            width=470,
-            bgcolor=BG_CARD,
-            border=ft.Border.all(1, BORDER_CARD),
-            border_radius=12,
-            padding=22,
-            content=ft.Column([
-                ft.Row([
-                    ft.Container(
-                        content=ico("chat_bubble_outline", size=24, color="white"),
-                        bgcolor=ACCENT_BLUE,
-                        padding=10,
-                        border_radius=10
+        def field(label, icon, *, password=False, hint=""):
+            return ft.TextField(
+                label=label,
+                hint_text=hint,
+                prefix_icon=icon,
+                bgcolor=INPUT_BG,
+                border_color=INPUT_BORDER,
+                focused_border_color=INPUT_FOCUS,
+                color=TEXT_DARK,
+                cursor_color=TEXT_DARK,
+                label_style=ft.TextStyle(color=TEXT_BODY, size=12),
+                text_style=ft.TextStyle(color=TEXT_DARK, size=14),
+                password=password,
+                can_reveal_password=password,
+                border_radius=8,
+                height=52,
+            )
+
+        username_field = field("Username", ft.Icons.PERSON)
+        password_field = field("Password", ft.Icons.LOCK, password=True)
+        fullname_field = field("Full name", ft.Icons.BADGE)
+        designation_field = field("Designation", ft.Icons.WORK_OUTLINE, hint="Captain, Secretary, Lupon…")
+        token_field = field("Developer token", ft.Icons.VPN_KEY, password=True)
+
+        form_body = ft.Column(spacing=12, tight=True, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
+        tab_boxes: dict[str, ft.Container] = {}
+
+        def primary_button(label, on_click, *, bgcolor=PRIMARY):
+            return ft.Button(
+                content=ft.Text(label, weight="bold", size=14, color="white", text_align=ft.TextAlign.CENTER),
+                bgcolor=bgcolor,
+                color="white",
+                height=48,
+                width=388,
+                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
+                on_click=on_click,
+            )
+
+        def paint_tabs():
+            for key, box in tab_boxes.items():
+                active = key == selected_role
+                box.bgcolor = NAVY if active else TAB_IDLE_BG
+                box.border = ft.Border.all(1, NAVY if active else CARD_BORDER)
+                label = box.content
+                if isinstance(label, ft.Text):
+                    label.color = "white" if active else TEXT_BODY
+                    label.weight = "bold" if active else "w500"
+
+        def rebuild_form():
+            form_body.controls.clear()
+            if selected_role == "resident":
+                form_body.controls.extend([
+                    ft.Text("Welcome, resident.", size=20, weight="bold", color=TEXT_DARK, text_align=ft.TextAlign.CENTER),
+                    ft.Text(
+                        "File a grievance, track your case status, and receive barangay\nguidance — no account needed.",
+                        size=13,
+                        color=TEXT_BODY,
+                        text_align=ft.TextAlign.CENTER,
                     ),
-                    ft.Column([
-                        ft.Container(
-                            content=ft.Text("CITIZEN PORTAL", size=9, weight="bold", color="#93C5FD"),
-                            bgcolor="#1E3A8A", padding=ft.Padding.only(left=6, right=6, top=2, bottom=2),
-                            border_radius=4
-                        ),
-                        ft.Text("Resident Feedback Portal", size=17, weight="bold", color="white"),
-                        ft.Text("Naga City Citizens / Community Feedback Interface", size=11, color=TEXT_MUTED)
-                    ], spacing=2)
-                ], spacing=12),
-                ft.Divider(color=BORDER_CARD, height=18),
-                ft.Text("Key Objectives & System Capabilities:", size=11, weight="bold", color="#94A3B8"),
-                feature_item("translate", "Accepts free-form feedback in Bikol-Naga, Filipino, English, or mixed Taglish/Bikolish"),
-                feature_item("psychology", "Automated AI Triage across 5 Sectors, Urgency Priority, and Sentiment"),
-                feature_item("menu_book", "Instant policy-grounded guidance based on Naga City Ordinances"),
-                feature_item("history", "Real-time tracking of submitted concerns via 'My Complaints'"),
-                feature_item("arrow_upward", "Automated case escalation to the Barangay Admin Decision Support System"),
-                ft.Container(height=8),
-                ft.Button(
-                    "Launch Resident Portal →",
-                    bgcolor=ACCENT_BLUE,
-                    color="white",
-                    height=42,
-                    width=430,
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                    on_click=lambda e: set_active_view("resident")
-                )
-            ], spacing=9)
+                    ft.Container(height=4),
+                    primary_button("Continue as Resident  →", on_continue_resident),
+                ])
+            elif selected_role == "admin":
+                form_body.controls.extend([
+                    ft.Text("Official login", size=20, weight="bold", color=TEXT_DARK, text_align=ft.TextAlign.CENTER),
+                    ft.Text(
+                        "For the Punong Barangay, Secretary, Lupon, and committee heads.",
+                        size=13,
+                        color=TEXT_BODY,
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                    username_field,
+                    password_field,
+                    primary_button("Sign in to DSS  →", on_official_login),
+                ])
+            else:
+                form_body.controls.extend([
+                    ft.Text("Register admin", size=20, weight="bold", color=TEXT_DARK, text_align=ft.TextAlign.CENTER),
+                    ft.Text(
+                        "Official accounts require a developer token issued by the project team.",
+                        size=13,
+                        color=TEXT_BODY,
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                    fullname_field,
+                    designation_field,
+                    username_field,
+                    password_field,
+                    token_field,
+                    primary_button("Create official account  →", on_register_admin, bgcolor="#047857"),
+                ])
+
+        def select_role(_e, role: str):
+            nonlocal selected_role
+            selected_role = role
+            message.value = ""
+            paint_tabs()
+            rebuild_form()
+            page.update()
+
+        def on_continue_resident(_e):
+            nonlocal current_user
+            current_user = {
+                "user_id": None,
+                "username": "resident",
+                "role": "resident",
+                "full_name": "Resident",
+                "designation": "Citizen",
+            }
+            set_active_view("resident")
+
+        def on_official_login(_e):
+            nonlocal current_user
+            username = (username_field.value or "").strip()
+            password = (password_field.value or "").strip()
+            if not username or not password:
+                message.value = "Enter your official username and password."
+                message.color = ERROR_COLOR
+                page.update()
+                return
+            user = authenticate_user(username, password)
+            if not user:
+                message.value = "Those credentials were not recognized."
+                message.color = ERROR_COLOR
+                page.update()
+                return
+            if user.get("role") not in ("admin", "superadmin", "super_admin"):
+                message.value = "This portal is reserved for barangay officials."
+                message.color = ERROR_COLOR
+                page.update()
+                return
+            current_user = user
+            set_active_view("admin")
+
+        def on_register_admin(_e):
+            username = (username_field.value or "").strip()
+            password = (password_field.value or "").strip()
+            fullname = (fullname_field.value or "").strip()
+            designation = (designation_field.value or "").strip()
+            token = (token_field.value or "").strip()
+            if not fullname or not designation or not username or not password:
+                message.value = "Complete all registration fields."
+                message.color = ERROR_COLOR
+                page.update()
+                return
+            if not token:
+                message.value = "A developer token is required before an official account can be created."
+                message.color = ERROR_COLOR
+                page.update()
+                return
+            success = register_user(username, password, "admin", fullname, designation, token)
+            if success:
+                message.value = "Account created. Switch to Official Login to sign in."
+                message.color = SUCCESS_COLOR
+                username_field.value = ""
+                password_field.value = ""
+                fullname_field.value = ""
+                designation_field.value = ""
+                token_field.value = ""
+            else:
+                message.value = "Registration failed. Check the token, or choose another username."
+                message.color = ERROR_COLOR
+            page.update()
+
+        def make_tab(role: str, caption: str, *, radius: ft.BorderRadius) -> ft.Container:
+            box = ft.Container(
+                expand=True,
+                padding=ft.Padding.symmetric(vertical=11, horizontal=6),
+                bgcolor=TAB_IDLE_BG,
+                border=ft.Border.all(1, CARD_BORDER),
+                border_radius=radius,
+                alignment=ft.Alignment.CENTER,
+                on_click=lambda e, r=role: select_role(e, r),
+                content=ft.Text(caption, size=12, color=TEXT_BODY, text_align=ft.TextAlign.CENTER),
+            )
+            tab_boxes[role] = box
+            return box
+
+        tab_row = ft.Row(
+            [
+                make_tab("resident", "Resident Access", radius=ft.BorderRadius.only(top_left=8, bottom_left=8, top_right=0, bottom_right=0)),
+                make_tab("admin", "Official Login", radius=ft.BorderRadius.all(0)),
+                make_tab("register", "Register Admin", radius=ft.BorderRadius.only(top_left=0, bottom_left=0, top_right=8, bottom_right=8)),
+            ],
+            spacing=0,
         )
+        paint_tabs()
+        rebuild_form()
 
-        # Card 2: Admin DSS (Figure 2)
-        admin_card = ft.Container(
-            width=470,
-            bgcolor=BG_CARD,
-            border=ft.Border.all(1, BORDER_CARD),
-            border_radius=12,
-            padding=22,
-            content=ft.Column([
-                ft.Row([
-                    ft.Container(
-                        content=ico("dashboard", size=24, color="white"),
-                        bgcolor=ACCENT_GREEN,
-                        padding=10,
-                        border_radius=10
-                    ),
-                    ft.Column([
-                        ft.Container(
-                            content=ft.Text("ADMINISTRATIVE DSS", size=9, weight="bold", color="#A7F3D0"),
-                            bgcolor="#064E3B", padding=ft.Padding.only(left=6, right=6, top=2, bottom=2),
-                            border_radius=4
-                        ),
-                        ft.Text("BaranGAI Decision Support", size=17, weight="bold", color="white"),
-                        ft.Text("Barangay Officials & Staff Administrative DSS", size=11, color=TEXT_MUTED)
-                    ], spacing=2)
-                ], spacing=12),
-                ft.Divider(color=BORDER_CARD, height=18),
-                ft.Text("Key Objectives & System Capabilities:", size=11, weight="bold", color="#94A3B8"),
-                feature_item("analytics", "Triage Monitor: Real-time sentiment trends & sectoral resource spikes", ACCENT_GREEN),
-                feature_item("low_priority", "Active Case Queue: Automatically prioritized for urgent safety concerns", ACCENT_GREEN),
-                feature_item("policy", "RAG Precedent Engine: DILG Memorandums & Historical Summons Precedents", ACCENT_GREEN),
-                feature_item("how_to_reg", "Human Execution: Administrative Approval or Manual Override by Official", ACCENT_GREEN),
-                feature_item("security", "Mitigates Administrative Bias ('Padrino System') via Objective NLP", ACCENT_GREEN),
-                ft.Container(height=8),
-                ft.Button(
-                    "Launch Admin Dashboard 🔒",
-                    bgcolor=ACCENT_GREEN,
-                    color="white",
-                    height=42,
-                    width=430,
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-                    on_click=lambda e: request_admin_access("admin")
-                )
-            ], spacing=9)
+        logo = ft.Container(
+            width=56,
+            height=56,
+            border_radius=14,
+            bgcolor=NAVY,
+            alignment=ft.Alignment.CENTER,
+            content=ico("account_balance", size=28, color="white"),
         )
 
         return ft.Container(
             expand=True,
-            padding=20,
-            alignment=ft.Alignment(0, 0),
-            content=ft.Column([
-                # Top CSPC & Research Banner
-                ft.Column([
-                    ft.Row([
-                        ico("school", size=18, color=ACCENT_BLUE),
-                        ft.Text("Camarines Sur Polytechnic Colleges · College of Computer Studies · Team ALFONSO", size=11, color=TEXT_MUTED, weight="bold"),
-                    ], alignment=ft.MainAxisAlignment.CENTER, spacing=6),
-                    ft.Text("BRGYSentiSense", size=30, weight="bold", color="white"),
-                    ft.Text("MULTILINGUAL SENTIMENT ANALYSIS AND ISSUE CLASSIFICATION OF RESIDENT FEEDBACK USING MBERT AND XLM-ROBERTA FOR LOCAL GOVERNANCE DECISION SUPPORT", size=11, color="#94A3B8", weight="bold", text_align=ft.TextAlign.CENTER),
-                    ft.Text("Validated by Partner BLGU Naga (Naga City, Camarines Sur) · 500 Municipal Records (RA 10173 Scrubbed)", size=10.5, color=ACCENT_GREEN, weight="bold"),
-                    ft.Text("Select an operational module to launch:", size=11.5, color=TEXT_MUTED),
-                ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=3),
-                ft.Container(height=12),
-
-                # Two Primary Cards
-                ft.Row([resident_card, admin_card], alignment=ft.MainAxisAlignment.CENTER, spacing=20),
-
-                ft.Container(height=12),
-                # Bottom architectural pills
-                ft.Row([
-                    ft.Container(content=ft.Text("🤖 Models: mBERT & XLM-RoBERTa", size=10, color="#93C5FD"), bgcolor="#1E293B", padding=ft.Padding.symmetric(horizontal=10, vertical=4), border_radius=12),
-                    ft.Container(content=ft.Text("🏛️ Partner: BLGU Naga Validated", size=10, color="#A7F3D0"), bgcolor="#1E293B", padding=ft.Padding.symmetric(horizontal=10, vertical=4), border_radius=12),
-                    ft.Container(content=ft.Text("📊 5 Governance Sectors", size=10, color="#FED7AA"), bgcolor="#1E293B", padding=ft.Padding.symmetric(horizontal=10, vertical=4), border_radius=12),
-                    ft.Container(content=ft.Text("⭐ Intervenor Rubric (κ = 0.82)", size=10, color="#FDE68A"), bgcolor="#1E293B", padding=ft.Padding.symmetric(horizontal=10, vertical=4), border_radius=12),
-                    ft.Container(content=ft.Text("🔒 RA 10173 Presidio Scrubbed", size=10, color="#FBCFE8"), bgcolor="#1E293B", padding=ft.Padding.symmetric(horizontal=10, vertical=4), border_radius=12),
-                ], alignment=ft.MainAxisAlignment.CENTER, spacing=10)
-            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, alignment=ft.MainAxisAlignment.CENTER, scroll=ft.ScrollMode.AUTO)
+            bgcolor="#F1F5F9",
+            alignment=ft.Alignment.CENTER,
+            padding=24,
+            content=ft.Column(
+                [
+                    ft.Container(
+                        width=460,
+                        border_radius=16,
+                        bgcolor="white",
+                        border=ft.Border.all(1, "#E8EEF4"),
+                        padding=ft.Padding.only(left=36, right=36, top=36, bottom=28),
+                        shadow=ft.BoxShadow(
+                            spread_radius=0,
+                            blur_radius=28,
+                            color="#0F172A14",
+                            offset=ft.Offset(0, 10),
+                        ),
+                        content=ft.Column(
+                            [
+                                logo,
+                                ft.Text("BRGYSentiSense", size=24, weight=ft.FontWeight.BOLD, color=TEXT_DARK),
+                                ft.Text("Barangay Decision Support System", size=13, color=TEXT_MUTED),
+                                ft.Container(height=6),
+                                ft.Container(height=1, bgcolor="#E2E8F0"),
+                                ft.Container(height=6),
+                                tab_row,
+                                ft.Container(height=10),
+                                form_body,
+                                message,
+                                ft.Container(height=8),
+                                ft.Text(
+                                    "Data Privacy Act of 2012 (RA 10173) compliant.",
+                                    size=11,
+                                    color=TEXT_MUTED,
+                                    text_align=ft.TextAlign.CENTER,
+                                ),
+                            ],
+                            spacing=8,
+                            tight=True,
+                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    ),
+                ],
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                spacing=0,
+                scroll=ft.ScrollMode.AUTO,
+                expand=True,
+            ),
         )
 
     def set_active_view(view_name):
+        nonlocal current_user
         if view_name == "admin":
             content_area.content = build_admin_dashboard()
         elif view_name == "resident":
             content_area.content = build_resident_portal()
         else:
             content_area.content = build_gateway_view()
+            current_user = None   # Clear user on logout
         page.update()
 
     page.add(content_area)
     init_view = os.environ.get("BRGY_INITIAL_VIEW", "gateway").lower()
     if len(sys.argv) > 1 and sys.argv[1].lower() in ("resident", "admin", "gateway"):
         init_view = sys.argv[1].lower()
-    set_active_view(init_view)
+    try:
+        set_active_view(init_view)
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        content_area.content = ft.Container(
+            expand=True,
+            alignment=ft.Alignment.CENTER,
+            content=ft.Text(f"Unable to load the interface:\n{exc}", color="#F87171", text_align=ft.TextAlign.CENTER),
+        )
+        page.update()
+
+def launch_flet_dashboard(target_main, app_title="Barangay SentiSense", preferred_port=8550):
+    """
+    Intelligent launcher for Barangay SentiSense Flet apps:
+    - On Local Windows / desktop with GUI display: launches native popup Flet desktop window.
+    - On Remote Headless Linux Server (SSH): runs web server on dedicated port and prints clickable URL with instructions.
+    """
+    import socket
+    has_display = os.environ.get("DISPLAY") is not None or sys.platform in ("win32", "darwin")
+
+    if has_display:
+        print(f"\n[FLET] Opening Native Desktop Window for {app_title}...", flush=True)
+        ft.run(target_main, view=ft.AppView.FLET_APP)
+    else:
+        # Headless mode on remote Linux server (e.g. hpc.cspc.edu.ph SSH)
+        chosen_port = preferred_port
+        for p in [preferred_port, preferred_port + 1, preferred_port + 2, 8560, 8565]:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    s.bind(("0.0.0.0", p))
+                    chosen_port = p
+                    break
+                except OSError:
+                    continue
+
+        print("\n" + "=" * 70, flush=True)
+        print(f"🏛️  {app_title.upper()}", flush=True)
+        print("=" * 70, flush=True)
+        print("ℹ️  Connected to Remote SSH Linux Server (hpc.cspc.edu.ph).", flush=True)
+        print("   Because the remote server is headless (no display), the Flet UI is hosted at:\n", flush=True)
+        print(f"   👉 URL: http://localhost:{chosen_port}", flush=True)
+        print(f"   👉 Or open via the VS Code 'Ports' tab (Port {chosen_port})", flush=True)
+        print("\n💡 TIPS:", flush=True)
+        print("   • Ctrl + Click the link above to open it directly in your browser.", flush=True)
+        print("   • If you want an AUTOMATIC POP-UP WINDOW (Native Desktop App):", flush=True)
+        print("     Run this command in the local terminal of your laptop (CMD / PowerShell).", flush=True)
+        print("=" * 70 + "\n", flush=True)
+        ft.run(target_main, view=ft.AppView.WEB_BROWSER, port=chosen_port, host="0.0.0.0")
 
 if __name__ == "__main__":
-    try:
-        from streamlit.runtime.scriptrunner import get_script_run_ctx  # type: ignore
-        if get_script_run_ctx() is not None:
-            import streamlit as st  # type: ignore
-            st.stop()
-    except Exception:
-        pass
-    ft.run(main, view=ft.AppView.FLET_APP)
+    launch_flet_dashboard(main, app_title="Barangay SentiSense - System Prototype", preferred_port=8550)

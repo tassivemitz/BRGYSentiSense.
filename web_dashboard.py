@@ -26,6 +26,7 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 from rag_service import generate_action_plan
+from triage_domain import calibrate_triage, HEALTH_SANITATION_KEYWORDS
 
 # ------------------------------------------------------------------------------
 # 1. PAGE CONFIGURATION & EXECUTIVE THEME
@@ -233,6 +234,13 @@ SECTOR_KEYWORDS = {
     ]
 }
 
+# Extend Health & Sanitation with the curated Bikol-Naga sanitation lexicon so
+# keyword routing recognises terms such as "udo" (excrement), "palinigan"
+# (to have cleaned) and "orig" (pig) that the trained models never saw.
+SECTOR_KEYWORDS["Health & Sanitation"] = list(dict.fromkeys(
+    SECTOR_KEYWORDS["Health & Sanitation"] + list(HEALTH_SANITATION_KEYWORDS)
+))
+
 
 # ------------------------------------------------------------------------------
 # 3. MODEL INFERENCE ENGINE
@@ -388,7 +396,23 @@ def predict_triage(text: str):
     # 4. Language
     lang = detect_language(text, models["language"])
 
-    # 5. Grounded Action Plan (RAG)
+    # 5. Domain guardrails (Bikol-Naga sanitation lexicon).
+    #    The trained classifiers are blind to low-resource Bikol sanitation
+    #    terms, so a deterministic layer corrects obvious polarity/sector flips.
+    calibration = calibrate_triage(text, sector, sentiment, priority)
+    if calibration["sector"] != sector:
+        sector = calibration["sector"]
+        sector_conf = max(sector_conf, 96.0)
+    if calibration["sentiment"] != sentiment:
+        sentiment = calibration["sentiment"]
+        sentiment_conf = max(sentiment_conf, 94.0)
+        if sentiment == "Negative":
+            score = min(score, -0.80)
+    if calibration["priority"] != priority:
+        priority = calibration["priority"]
+        priority_conf = max(priority_conf, 92.0)
+
+    # 6. Grounded Action Plan (RAG)
     action_plan = generate_action_plan(sector, text, priority)
 
     return {
@@ -429,25 +453,21 @@ def fetch_complaints_data():
 def insert_complaint_record(raw_text: str, triage_data: dict, submitted_by: str = "Resident_Portal"):
     conn = get_db_connection()
     cur = conn.cursor()
-    
-    cur.execute("SELECT count(*) FROM complaints")
-    count = cur.fetchone()[0] + 1
-    case_code = f"#BT-2026-{count:04d}"
+
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     cur.execute("""
         INSERT INTO complaints (
-            case_code, raw_text, sector, sentiment, score, priority,
+            raw_text, sector, sentiment, score, priority,
             confidence, model, tags, precedent, status, submitted_by, submitted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
-        case_code,
         raw_text,
         triage_data["sector"],
         triage_data["sentiment"],
         triage_data["score"],
         triage_data["priority"],
-        f"{triage_data['sector_conf']:.1f}%",
+        f"{triage_data["sector_conf"]:.1f}%",
         "XLM-RoBERTa + mBERT Edge",
         triage_data["language"],
         triage_data["precedent"],
@@ -455,11 +475,20 @@ def insert_complaint_record(raw_text: str, triage_data: dict, submitted_by: str 
         submitted_by,
         now_str
     ))
+
+    # Get the auto-generated ID and create case code
+    complaint_id = cur.lastrowid
+    case_code = f"#BT-2026-{complaint_id:04d}"
+
+    # Update the case_code field with the generated value
+    cur.execute(
+        "UPDATE complaints SET case_code = ? WHERE id = ?",
+        (case_code, complaint_id)
+    )
+
     conn.commit()
     conn.close()
     return case_code
-
-
 def update_case_status(case_code: str, new_status: str, admin_notes: str = ""):
     conn = get_db_connection()
     cur = conn.cursor()
@@ -858,10 +887,13 @@ with tab_portal:
 
         if submit_btn and complaint_input.strip():
             triage_res = predict_triage(complaint_input.strip())
-            new_code = insert_complaint_record(complaint_input.strip(), triage_res, submitted_by="Resident_Portal")
-            triage_res["case_code"] = new_code
-            st.session_state["last_portal_triage"] = triage_res
-            st.success(f"Grievance successfully registered! Case Reference ID: {new_code}")
+            try:
+                new_code = insert_complaint_record(complaint_input.strip(), triage_res, submitted_by="Resident_Portal")
+                triage_res["case_code"] = new_code
+                st.session_state["last_portal_triage"] = triage_res
+                st.success(f"Grievance successfully registered! Case Reference ID: {new_code}")
+            except Exception as e:
+                st.error(f"Failed to register grievance: {str(e)}")
 
     with portal_right:
         st.markdown("##### 📡 Automated AI Triage & Telemetry")
@@ -1157,11 +1189,21 @@ with tab_audit:
             
             submit_eval = st.form_submit_button("Submit Evaluation Rating", use_container_width=True)
             if submit_eval:
-                record_rubric_evaluation(eval_case_code, evaluator_role, s1, s2, s3, s4, eval_notes)
-                st.success("Evaluation rating successfully recorded into database!")
+                # Check if case code exists
+                conn = get_db_connection()
+                cur = conn.cursor()
+                cur.execute("SELECT id FROM complaints WHERE case_code = ?", (eval_case_code,))
+                result = cur.fetchone()
+                conn.close()
+
+                if result:
+                    record_rubric_evaluation(eval_case_code, evaluator_role, s1, s2, s3, s4, eval_notes)
+                    st.success("Evaluation rating successfully recorded into database!")
+                else:
+                    st.error(f"Case code {eval_case_code} not found in the database. Please check the case code and try again.")
 
     with a_col2:
-        st.markdown("##### 🏛️ Official BLGU Naga Validation Certificate")
+        st.markdown("🏛️ Official BLGU Naga Validation Certificate")
         st.markdown("""
         <div class="panel-card" style="border-left: 5px solid #10B981;">
             <h4 style="color: #34D399; margin-top: 0; font-size: 16px;">CERTIFICATE OF DATASET REALISM & DSS VALIDATION</h4>

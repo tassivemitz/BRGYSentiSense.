@@ -37,6 +37,18 @@ KB_DIR = BASE_DIR / "naga_knowledge_base"
 EMBED_MODEL = "bge-m3"
 
 
+def _has_any_word(text: str, words: list[str]) -> bool:
+    """Word-boundary match so 'dalan' does not hit 'daanan' or 'dumi' hit 'maruming'."""
+    t = (text or "").lower()
+    for w in words:
+        if " " in w:
+            if w in t:
+                return True
+        elif re.search(r"\b" + re.escape(w) + r"\b", t):
+            return True
+    return False
+
+
 class OllamaBGEM3EmbeddingFunction(chromadb.EmbeddingFunction):
     """Custom ChromaDB embedding function using Ollama's bge-m3 model."""
 
@@ -217,25 +229,53 @@ _CHROMA_READY = False
 def _init_chroma_search():
     """
     Initializes ChromaDB collection with BGE-M3 Ollama embedding function
-    for multilingual semantic search (Bikol/Filipino/English).
+    (1024 dimensions) to match the indexed naga_ordinances collection.
+    Falls back gracefully to fast MiniLM or TF-IDF if Ollama is unavailable.
     """
     global _CHROMA_COLLECTION, _CHROMA_READY
     if _CHROMA_READY:
         return _CHROMA_COLLECTION
 
-    if CHROMA_AVAILABLE and OLLAMA_AVAILABLE and CHROMA_DIR.exists():
+    if CHROMA_AVAILABLE and CHROMA_DIR.exists():
         try:
-            ollama_ef = OllamaBGEM3EmbeddingFunction()
             client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-            _CHROMA_COLLECTION = client.get_collection(
-                name="naga_ordinances",
-                embedding_function=ollama_ef
-            )
-            if _CHROMA_COLLECTION.count() > 0:
-                _CHROMA_READY = True
-                print(f"[RAG] ChromaDB + BGE-M3 semantic search initialized ({_CHROMA_COLLECTION.count()} docs)")
-            else:
-                _CHROMA_COLLECTION = None
+
+            # 1. Primary: Ollama BGE-M3 (1024 dimensions)
+            ollama_ef = None
+            if OLLAMA_AVAILABLE:
+                try:
+                    ef = OllamaBGEM3EmbeddingFunction()
+                    test_vec = ef(["test connectivity"])
+                    if test_vec and len(test_vec[0]) == 1024:
+                        ollama_ef = ef
+                except Exception as ef_err:
+                    print(f"[RAG] Ollama BGE-M3 check failed ({ef_err}), checking fallbacks...")
+                    ollama_ef = None
+
+            if ollama_ef is not None:
+                _CHROMA_COLLECTION = client.get_collection(
+                    name="naga_ordinances",
+                    embedding_function=ollama_ef
+                )
+                if _CHROMA_COLLECTION.count() > 0:
+                    _CHROMA_READY = True
+                    print(f"[RAG] ChromaDB + BGE-M3 semantic search initialized ({_CHROMA_COLLECTION.count()} docs)")
+                    return _CHROMA_COLLECTION
+
+            # 2. Fallback: naga_ordinances_fast (384 dimensions, works with Chroma default embedder)
+            try:
+                fast_col = client.get_collection(name="naga_ordinances_fast")
+                if fast_col.count() > 0:
+                    _CHROMA_COLLECTION = fast_col
+                    _CHROMA_READY = True
+                    print(f"[RAG] ChromaDB fast MiniLM semantic search initialized ({_CHROMA_COLLECTION.count()} docs)")
+                    return _CHROMA_COLLECTION
+            except Exception:
+                pass
+
+            # 3. Fallback: TF-IDF
+            print("[RAG] ChromaDB 1024-dim embedding model unavailable, using TF-IDF fallback")
+            _CHROMA_COLLECTION = None
         except Exception as e:
             print(f"[RAG] ChromaDB init failed, using TF-IDF fallback: {e}")
             _CHROMA_COLLECTION = None
@@ -340,15 +380,13 @@ def generate_kp_form_7(
 
     complainant = complainant_id if complainant_id else "Resident_XXXX"
     respondent = "Respondent (Kapitbahay / Inirereklamo)"
-    c_code = case_code if case_code else "KP-2026-NAGA"
+    c_code = case_code if case_code else "KP-2026-001"
     notice_timeline = "Within 3 to 5 working days upon receipt of KP Form No. 9 Summons"
     hearing_window = "1st Conciliation Hearing before Punong Barangay within 15 days (RA 7160 Sec. 410)"
 
     form_text = f"""================================================================================
 REPUBLIKA NG PILIPINAS
-LALAWIGAN NG CAMARINES SUR
-LUNGSOD NG NAGA
-BARANGAY TRIANGULO
+PAMAHALAANG LOKAL NA PAMBARANGAY
 TANGGAPAN NG LUPON TAGAPAMAYAPA
 ================================================================================
 
@@ -391,16 +429,15 @@ Pangalan at Lagda ng Maysumbong ({complainant})
 
 
 TINANGGAP AT ITINALA SA DOCKET NGAYON:
-Araw ng Pagtanggap: [Recorded in BaranGAI DSS System]
+Araw ng Pagtanggap: [Recorded in Barangay DSS System]
 Patawag / Hearing Notice: {notice_timeline}
 Takdang Pagdinig: {hearing_window}
 
 
 _________________________________________
 PUNONG BARANGAY / TAGAPANGULO NG LUPON
-Barangay Triangulo, Lungsod ng Naga
-================================================================================
-"""
+Tanggapan ng Punong Barangay / Lupon Tagapamayapa
+================================================================================"""
 
     return {
         "kp_form_no": "KP Form No. 7 (Sumbong)",
@@ -420,6 +457,7 @@ def generate_action_plan(
     complaint_text: str,
     sector: str,
     priority: str,
+    query_engine = None,
     case_code: str = "",
     complainant_id: str = "Resident_XXXX"
 ) -> dict:
@@ -430,6 +468,17 @@ def generate_action_plan(
     """
     sections, vectorizer, doc_matrix = get_rag_search_engine()
     best_sec = ""
+
+    # Parameter swap resilience (e.g. if called as generate_action_plan(sector, text, priority))
+    known_sectors = {
+        "Public Infrastructure", "Infrastructure",
+        "Public Safety", "Safety",
+        "Health & Sanitation", "Health",
+        "Peace & Order", "Peace and Order",
+        "Others / General", "Others", "General", "Dispute"
+    }
+    if complaint_text in known_sectors and sector not in known_sectors:
+        complaint_text, sector = sector, complaint_text
 
     # Normalize sector to manuscript 5 sectors
     sec_norm = sector.strip()
@@ -444,102 +493,94 @@ def generate_action_plan(
     elif sec_norm in ("General", "Others / General", "Others/General", "General / Others"):
         sector = "Others / General"
 
-    # ========================================================================
-    # 1. PRIMARY: ChromaDB + BGE-M3 Semantic Search (Multilingual)
-    # ========================================================================
-    # Try semantic search first — this handles Bikol/Filipino/Tagalog queries
-    # better than TF-IDF because BGE-M3 understands multilingual semantics.
-    best_sec = chromadb_semantic_search(complaint_text, sector=sector, n_results=3)
+    sections, vectorizer, doc_matrix = get_rag_search_engine()
 
-    # ========================================================================
-    # 2. FALLBACK: Keyword Matching + TF-IDF (if semantic search returned nothing)
-    # ========================================================================
-    if not best_sec:
-        sections, vectorizer, doc_matrix = get_rag_search_engine()
-
-        # Sector-Constrained Knowledge Base Retrieval
-        # Filter sections strictly matching the predicted sector using explicit section headers
-        def get_section_sector(sec_text: str) -> str:
-            header = sec_text.splitlines()[0].upper() if sec_text else ""
-            if any(k in header for k in ["1. INFRASTRUCTURE", "2. INFRASTRUCTURE", "3. INFRASTRUCTURE"]):
-                return "Public Infrastructure"
-            if any(k in header for k in ["5. SAFETY", "PUBLIC SAFETY"]):
-                return "Public Safety"
-            if any(k in header for k in ["6. HEALTH", "7. HEALTH"]):
-                return "Health & Sanitation"
-            if any(k in header for k in ["4. SAFETY: PEACE", "8. DISPUTE", "9. DISPUTE"]):
-                return "Peace & Order"
-            if any(k in header for k in ["10. GENERAL", "CITIZEN"]):
-                return "Others / General"
+    def get_section_sector(sec_text: str) -> str:
+        header = sec_text.splitlines()[0].upper() if sec_text else ""
+        if any(k in header for k in ["1. INFRASTRUCTURE", "2. INFRASTRUCTURE", "3. INFRASTRUCTURE"]):
+            return "Public Infrastructure"
+        if any(k in header for k in ["5. SAFETY", "PUBLIC SAFETY"]):
+            return "Public Safety"
+        if any(k in header for k in ["6. HEALTH", "7. HEALTH"]):
+            return "Health & Sanitation"
+        if any(k in header for k in ["4. SAFETY: PEACE", "8. DISPUTE", "9. DISPUTE"]):
+            return "Peace & Order"
+        if any(k in header for k in ["10. GENERAL", "CITIZEN"]):
             return "Others / General"
+        return "Others / General"
 
-        sector_filtered_sections = [
-            sec for sec in sections if get_section_sector(sec) == sector
-        ]
-        if not sector_filtered_sections:
-            sector_filtered_sections = sections
+    sector_filtered_sections = [
+        sec for sec in sections if get_section_sector(sec) == sector
+    ]
+    if not sector_filtered_sections:
+        sector_filtered_sections = sections
 
-        # Domain sub-topic routing priority
-        c_lower = complaint_text.lower()
-        if sector == "Public Infrastructure":
-            if any(w in c_lower for w in ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "kuryente", "casureco"]):
-                sec_matches = [s for s in sector_filtered_sections if "1. INFRASTRUCTURE" in s]
-                if sec_matches:
-                    best_sec = sec_matches[0]
-            elif any(w in c_lower for w in ["kanal", "estero", "barado", "basura", "drainage", "declog"]):
-                sec_matches = [s for s in sector_filtered_sections if "2. INFRASTRUCTURE" in s]
-                if sec_matches:
-                    best_sec = sec_matches[0]
-            elif any(w in c_lower for w in ["kalsada", "dalan", "tinampo", "tulay", "lubak", "manhole", "daan", "raot"]):
-                sec_matches = [s for s in sector_filtered_sections if "3. INFRASTRUCTURE" in s]
-                if sec_matches:
-                    best_sec = sec_matches[0]
-        elif sector == "Health & Sanitation":
-            if any(w in c_lower for w in ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "patay", "bangkay"]):
-                sec_matches = [s for s in sector_filtered_sections if "7. HEALTH" in s]
-                if sec_matches:
-                    best_sec = sec_matches[0]
-            elif any(w in c_lower for w in ["dengue", "lamok", "fogging", "misting", "larvicidal"]):
-                sec_matches = [s for s in sector_filtered_sections if "6. HEALTH" in s]
-                if sec_matches:
-                    best_sec = sec_matches[0]
-        elif sector == "Peace & Order":
-            if any(w in c_lower for w in ["videoke", "karaoke", "ingay", "ribok", "patugtog", "sound"]):
-                sec_matches = [s for s in sector_filtered_sections if "4. SAFETY" in s or "VIDEOKE" in s]
-                if sec_matches:
-                    best_sec = sec_matches[0]
-            elif any(w in c_lower for w in ["utang", "loan", "pera", "boundary", "bakod", "lote", "tsismis", "patawag", "summons", "lupon", "kp form", "alitan", "kapitbahay", "kataid"]):
-                sec_matches = [s for s in sector_filtered_sections if "8. DISPUTE" in s or "9. DISPUTE" in s]
-                if sec_matches:
-                    best_sec = sec_matches[0]
-        elif sector == "Public Safety":
-            sec_matches = [s for s in sector_filtered_sections if "5. SAFETY" in s]
+    # Keyword sub-topic routing first so ordinance/steps match the complaint,
+    # even if Chroma MiniLM returns a same-sector but wrong ordinance.
+    best_sec = ""
+    c_lower = complaint_text.lower()
+    if sector == "Public Infrastructure":
+        if any(w in c_lower for w in ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "kuryente", "casureco"]):
+            sec_matches = [s for s in sector_filtered_sections if "1. INFRASTRUCTURE" in s]
             if sec_matches:
                 best_sec = sec_matches[0]
-        elif sector == "Others / General":
-            sec_matches = [s for s in sector_filtered_sections if "10. GENERAL" in s]
+        elif any(w in c_lower for w in ["kanal", "estero", "barado", "basura", "drainage", "declog", "garbage"]):
+            sec_matches = [s for s in sector_filtered_sections if "2. INFRASTRUCTURE" in s]
             if sec_matches:
                 best_sec = sec_matches[0]
+        elif any(w in c_lower for w in ["kalsada", "dalan", "tinampo", "tulay", "bridge", "lubak", "manhole", "daan", "raot", "road"]):
+            sec_matches = [s for s in sector_filtered_sections if "3. INFRASTRUCTURE" in s]
+            if sec_matches:
+                best_sec = sec_matches[0]
+    elif sector == "Health & Sanitation":
+        if any(w in c_lower for w in ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "patay", "bangkay", "dead", "carcass", "dog", "aso"]):
+            sec_matches = [s for s in sector_filtered_sections if "7. HEALTH" in s]
+            if sec_matches:
+                best_sec = sec_matches[0]
+        elif any(w in c_lower for w in ["dengue", "lamok", "fogging", "misting", "larvicidal"]):
+            sec_matches = [s for s in sector_filtered_sections if "6. HEALTH" in s]
+            if sec_matches:
+                best_sec = sec_matches[0]
+        elif any(w in c_lower for w in ["basura", "garbage", "uncollected", "kalat", "udo", "septic", "baho"]):
+            sec_matches = [s for s in sector_filtered_sections if "6. HEALTH" in s]
+            if sec_matches:
+                best_sec = sec_matches[0]
+    elif sector == "Peace & Order":
+        if any(w in c_lower for w in ["videoke", "karaoke", "ingay", "ribok", "patugtog", "sound"]):
+            sec_matches = [s for s in sector_filtered_sections if "4. SAFETY" in s or "VIDEOKE" in s]
+            if sec_matches:
+                best_sec = sec_matches[0]
+        elif any(w in c_lower for w in ["utang", "loan", "pera", "boundary", "bakod", "lote", "tsismis", "patawag", "summons", "lupon", "kp form", "alitan", "kapitbahay", "kataid"]):
+            sec_matches = [s for s in sector_filtered_sections if "8. DISPUTE" in s or "9. DISPUTE" in s]
+            if sec_matches:
+                best_sec = sec_matches[0]
+    elif sector == "Public Safety":
+        sec_matches = [s for s in sector_filtered_sections if "5. SAFETY" in s]
+        if sec_matches:
+            best_sec = sec_matches[0]
+    elif sector == "Others / General":
+        sec_matches = [s for s in sector_filtered_sections if "10. GENERAL" in s]
+        if sec_matches:
+            best_sec = sec_matches[0]
 
-        # Final fallback to TF-IDF within sector if sub-topic priority did not select
-        if not best_sec and sector_filtered_sections:
-            try:
-                sub_vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
-                sub_mat = sub_vec.fit_transform(sector_filtered_sections)
-                q_vec = sub_vec.transform([complaint_text])
-                sims = cosine_similarity(q_vec, sub_mat)[0].copy()
+    if not best_sec:
+        best_sec = chromadb_semantic_search(complaint_text, sector=sector, n_results=3)
 
-                # Boost section if direct complaint words appear in it
-                c_words = [w.strip(".,!?\"'():;") for w in complaint_text.lower().split() if len(w) >= 3]
-                for idx, sec in enumerate(sector_filtered_sections):
-                    sec_lower = sec.lower()
-                    overlap = sum(1 for w in c_words if w in sec_lower)
-                    sims[idx] += overlap * 0.15
-
-                best_idx = int(sims.argmax())
-                best_sec = sector_filtered_sections[best_idx]
-            except Exception:
-                best_sec = sector_filtered_sections[0] if sector_filtered_sections else ""
+    if not best_sec and sector_filtered_sections:
+        try:
+            sub_vec = TfidfVectorizer(ngram_range=(1, 2), stop_words="english")
+            sub_mat = sub_vec.fit_transform(sector_filtered_sections)
+            q_vec = sub_vec.transform([complaint_text])
+            sims = cosine_similarity(q_vec, sub_mat)[0].copy()
+            c_words = [w.strip(".,!?\"'():;") for w in complaint_text.lower().split() if len(w) >= 3]
+            for idx, sec in enumerate(sector_filtered_sections):
+                sec_lower = sec.lower()
+                overlap = sum(1 for w in c_words if w in sec_lower)
+                sims[idx] += overlap * 0.15
+            best_idx = int(sims.argmax())
+            best_sec = sector_filtered_sections[best_idx]
+        except Exception:
+            best_sec = sector_filtered_sections[0] if sector_filtered_sections else ""
 
     # 2. Parse Ordinance Title
     ord_match = re.search(r"\[(?:Ordinance|Law)\]:\s*([^\n\r]+)", best_sec) if best_sec else None
@@ -547,15 +588,15 @@ def generate_action_plan(
         ordinance_title = ord_match.group(1).strip()
     else:
         if sector == "Public Safety":
-            ordinance_title = "Naga City Ordinance No. 2015-055 (Public Safety and Emergency Response Code) & BPAT Protocol"
+            ordinance_title = "Barangay Public Safety & Emergency Response Code (BPAT Protocol)"
         elif sector == "Public Infrastructure":
-            ordinance_title = "Naga City Resolution No. 2024-INF-030 (CASURECO II Joint Public Streetlight Restoration Protocol)"
+            ordinance_title = "Barangay Public Infrastructure & Streetlight Maintenance Protocol"
         elif sector == "Health & Sanitation":
-            ordinance_title = "City Health Ordinance No. 2019-011 (Sanitation & Dengue Vector Control Code)"
+            ordinance_title = "Barangay Sanitation, Vector Control & Health Center Protocol"
         elif sector == "Peace & Order":
-            ordinance_title = "Naga City Ordinance No. 2004-039 (Anti-Noise Pollution Act) / RA 7160 Katarungang Pambarangay"
+            ordinance_title = "Barangay Anti-Noise Disturbance Regulation / RA 7160 Katarungang Pambarangay"
         else:
-            ordinance_title = "Naga City Citizen's Charter & Barangay Administrative Services Protocol"
+            ordinance_title = "Barangay Citizen's Charter & Administrative Services Protocol"
 
     # 3. Parse Precedent Citation
     prec_match = re.search(r'Precedent Reference:\s*"([^"]+)"', best_sec) if best_sec else None
@@ -563,15 +604,15 @@ def generate_action_plan(
         precedent_citation = prec_match.group(1).strip()
     else:
         if sector == "Public Safety":
-            precedent_citation = "Barangay Public Safety Record #2025-SF-019 (Emergency Hazard Mitigation and Rapid Tanod Response)"
+            precedent_citation = "Barangay Public Safety Record #SF-019 (Emergency Hazard Mitigation and Rapid Tanod Response)"
         elif sector == "Public Infrastructure":
-            precedent_citation = "Barangay Infrastructure Resolution #2024-INF-088 (CASURECO II Joint Streetlight Restoration Protocol)"
+            precedent_citation = "Barangay Infrastructure Resolution #INF-088 (Local Streetlight & Road Restoration Protocol)"
         elif sector == "Health & Sanitation":
-            precedent_citation = "City Health Protocol No. 2024-HP-015 (Zone Dengue Cluster Misting and BHW Case Tracking)"
+            precedent_citation = "Barangay Health Protocol #HP-015 (Purok Dengue Misting and Sanitation Action)"
         elif sector == "Peace & Order":
-            precedent_citation = "Barangay Settlement Record Case #2024-KP-042 (Zone 4 Peace & Order Resolution / Lupon Conciliation)"
+            precedent_citation = "Barangay Lupon Conciliation Record #KP-042 (Community Dispute Mediation Protocol)"
         else:
-            precedent_citation = "Barangay Citizen Grievance & Administrative Redressal Record #2024-ADM-003"
+            precedent_citation = "Barangay Citizen Grievance & Administrative Redressal Record #ADM-003"
 
     sla = get_sla(sector, priority)
     department = DEPT_MAP.get(sector, DEPT_MAP["Others / General"])
@@ -579,26 +620,26 @@ def generate_action_plan(
 
     # 4. Tailored Step-by-Step Officer Action Protocol
     if sector == "Public Infrastructure":
-        if any(k in t_lower for k in ["ilaw", "light", "street light", "poste", "bumbilya", "pundido", "tulay", "raot"]):
+        if any(k in t_lower for k in ["ilaw", "light", "street light", "streetlight", "poste", "bumbilya", "pundido", "kuryente"]):
             steps = [
-                "Inspection & Triage: Deploy Barangay Committee on Infrastructure and coordinate with CASURECO II within target SLA.",
-                "Hazard Mitigation: If pedestrian path or bridge (tulay) is completely dark, set up temporary solar hazard markers and high-visibility cones.",
-                "Fixture Replacement: Coordinate replacement of defective LED lighting fixtures, photocells, or wiring with CASURECO II crew.",
-                "Verification & Resolution: Perform nighttime illumination inspection with zone coordinator and mark ticket resolved in database."
+                "Inspection & Triage: Deploy Barangay Committee on Infrastructure to inspect the reported fixture within target SLA.",
+                "Hazard Mitigation: If pedestrian path or bridge is dark, set up temporary solar hazard markers and high-visibility cones.",
+                "Fixture Replacement: Coordinate replacement of defective LED lighting fixtures, wiring, or bulbs with the utility maintenance crew.",
+                "Verification & Resolution: Perform nighttime illumination inspection with purok leader and mark ticket resolved in database."
             ]
-        elif any(k in t_lower for k in ["basura", "kanal", "estero", "barado", "dumi", "drainage", "declog"]):
+        elif any(k in t_lower for k in ["basura", "kanal", "estero", "barado", "dumi", "drainage", "declog", "garbage"]):
             steps = [
                 "Sanitation Dispatch: Deploy Barangay Sanitation Committee and clean-up crew to inspect canal blockage within 24 hours.",
-                "Declogging & Debris Hauling: Unclog obstructed drainage canal, clear silt/solid waste, and coordinate hauling truck with CENRO / SWMO.",
-                "Environmental Enforcement: Issue official citation warning to adjacent residents under Ordinance No. 2023-07 (Anti-Dumping Law).",
+                "Declogging & Debris Hauling: Unclog obstructed drainage canal, clear silt/solid waste, and coordinate hauling truck with Municipal Environment Office.",
+                "Environmental Enforcement: Issue official citation warning to adjacent residents under Local Anti-Dumping & Solid Waste Management Code.",
                 "Waterflow Verification: Verify unobstructed rainwater run-off post-declogging to prevent residential localized flooding."
             ]
         else:
             steps = [
                 "Hazard Inspection: Deploy Barangay Committee on Infrastructure to inspect the reported road hazard or pavement within 24 hours.",
-                "Accident Prevention: Deploy temporary safety hazard markers (high-visibility warning cones, caution tape, or warning solar lights).",
-                "Agency Referral: Issue urgent coordination endorsement to City Engineering Office (CEO) or DPWH for structural repair.",
-                "Verification & Closure: Conduct post-repair inspection with reporting resident and update status to 'Resolved' in barangai.db."
+                "Accident Prevention: Deploy temporary safety hazard markers (high-visibility warning cones, caution tape, or warning lights).",
+                "Agency Referral: Issue urgent coordination endorsement to Municipal Engineering Office (MEO) or DPWH for structural repair.",
+                "Verification & Closure: Conduct post-repair inspection with reporting resident and update status to 'Resolved' in database."
             ]
 
     elif sector == "Public Safety":
@@ -606,16 +647,16 @@ def generate_action_plan(
             "Emergency Dispatch: Mobilize on-duty Tanods and BPAT patrol unit to site within 15 minutes to de-escalate situation.",
             "Hazard Assessment: Secure perimeter, clear residents from active physical, fire, or electrical hazards, and set up hazard cones.",
             "Blotter Recording: Document complete incident timeline, witness testimonies, and damage in Barangay Police Blotter.",
-            "Escalation Protocol: If physical injuries, fire, or low live wires were involved, immediately escalate to Naga City Police (NCPO) or CASURECO II."
+            "Escalation Protocol: If physical injuries, fire, or live wires were involved, immediately escalate to Local Police Station (PNP) or Fire Bureau."
         ]
 
     elif sector == "Peace & Order":
         if any(k in t_lower for k in ["videoke", "karaoke", "ingay", "patugtog", "sound"]):
             steps = [
                 "Triage & Dispatch: Dispatch on-duty Barangay Peacekeeping Action Team (BPAT) or Tanod to site within 15 minutes.",
-                "Sound Verification: Measure noise disturbance, verify compliance with 10:00 PM quiet hours, and issue official verbal warning under Ord. 2004-039.",
+                "Sound Verification: Measure noise disturbance, verify compliance with 10:00 PM quiet hours, and issue official verbal warning.",
                 "Blotter Logging: Record incident and respondent details in the Barangay Police Blotter.",
-                "Mediation Escalation: For 2nd or repeated offenses, issue KP Form No. 9 Summons before the Lupon Tagapamayapa."
+                "Mediation Escalation: For repeated offenses, issue KP Form No. 9 Summons before the Lupon Tagapamayapa."
             ]
         else:
             steps = [
@@ -626,25 +667,38 @@ def generate_action_plan(
             ]
 
     elif sector == "Health & Sanitation":
-        if any(k in t_lower for k in ["gadan", "patay", "bangkay", "ido", "idu", "ayam", "rabies", "kagat"]):
+        if any(k in t_lower for k in ["gadan", "patay", "bangkay", "ido", "idu", "ayam", "rabies", "kagat", "dead", "carcass", "dog", "aso"]):
             steps = [
                 "Sanitary Containment: Deploy Barangay Sanitation Workers with protective PPE within 4 to 6 hours.",
                 "Deep Burial / Disinfection: Apply chlorinated lime and execute deep sanitary burial of animal carcass pursuant to Health Code.",
-                "Rabies & Animal Control: Coordinate with City Veterinary Office for impounding loose stray animals in the purok.",
-                "Victim Referral: If animal bite occurred, immediately refer patient to Naga City Animal Bite Center for anti-rabies vaccination."
+                "Rabies & Animal Control: Coordinate with Municipal Veterinary Office for impounding stray animals in the purok.",
+                "Victim Referral: If animal bite occurred, immediately refer patient to Municipal Animal Bite Treatment Center for anti-rabies vaccination."
+            ]
+        elif any(k in t_lower for k in [
+            "udo", "udu", "umudo", "dumi", "ati", "tai", "tae", "basura", "kalat",
+            "baho", "mabaho", "parong", "amoy", "nangangamoy", "septic", "poso",
+            "laboy", "sanitation", "sanitasyon", "palinigan", "palinis", "linis",
+            "excrement", "sewage", "nuisance", "garbage", "uncollected", "trash",
+        ]):
+            steps = [
+                "Sanitary Inspection: Deploy the Barangay Sanitation Committee and BHW to inspect the unsanitary condition within 24 hours.",
+                "Nuisance Abatement Notice: Serve a written sanitary order on the responsible household to clear the stagnant waste or excrement within 48 hours (City Health Ordinance No. 2019-011).",
+                "Disinfection & Hauling: Apply chlorinated lime on the affected area and coordinate residual waste hauling with the City Environment & Natural Resources Office (CENRO).",
+                "Animal & Vector Control: If livestock waste is the source, coordinate pen relocation or impounding with the City Veterinary Office, and conduct residual misting to stop fly and rodent breeding.",
+                "Verification & Closure: Re-inspect the site, record compliance in the barangay health ledger, and mark the ticket resolved.",
             ]
         elif any(k in t_lower for k in ["dengue", "lamok", "fogging", "misting", "larvicidal"]):
             steps = [
                 "BHW Deployment: Mobilize Barangay Health Workers (BHW) and BHERT for Aksyon 4S search-and-destroy inspection within 24 hours.",
-                "Vector Control: Coordinate scheduled chemical misting or larvicidal treatment with the Naga City Health Office (CHO).",
-                "Medical Assistance: Direct symptomatic residents to the Barangay Health Center for free NS1 Dengue Rapid Antigen Testing.",
+                "Vector Control: Coordinate scheduled chemical misting or larvicidal treatment with the Municipal Health Office (MHO).",
+                "Medical Assistance: Direct symptomatic residents to the Barangay Health Center for free NS1 Dengue Rapid Testing.",
                 "Purok Surveillance: Maintain active fever tracking in the purok cluster and log resolution in barangay health ledger."
             ]
         else:
             steps = [
                 "Health Station Triage: BHW front desk receives resident and checks vital signs at Barangay Health Station.",
                 "Medicine Dispensing: Check inventory and dispense available maintenance medications or oral rehydration salts.",
-                "Doctor Referral: Schedule patient for the visiting City Health Physician consultation on weekly clinic hours.",
+                "Doctor Referral: Schedule patient for the visiting Municipal Health Physician consultation on weekly clinic hours.",
                 "Follow-up Monitoring: Log patient case number in health center ledger for community wellness tracking."
             ]
 

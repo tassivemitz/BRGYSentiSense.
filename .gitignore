@@ -11,3 +11,8 @@ hpc_transformer_checkpoints*/
 hpc_pdf_cache/
 summons_training_dataset/
 .venv*/
+hpc_transformer_models*/
+db_backups/
+db_upgrade_temp/
+*.log
+prototype_main_before_db_upgrade.py

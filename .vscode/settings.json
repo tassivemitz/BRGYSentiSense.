@@ -5,5 +5,12 @@
     "reportMissingImports": "none",
     "reportMissingModuleSource": "none"
   },
-  "pyrefly.enable": false
+  "python.pyrefly.typeCheckingMode": "off",
+  "python.pyrefly.disableTypeErrors": true,
+  "python.pyrefly.disableLanguageServices": true,
+  "cursorpyright.analysis.diagnosticSeverityOverrides": {
+    "reportMissingImports": "none",
+    "reportMissingModuleSource": "none"
+  },
+  "cursorpyright.analysis.typeCheckingMode": "off"
 }
