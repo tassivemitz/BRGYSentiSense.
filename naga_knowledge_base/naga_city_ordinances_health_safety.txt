@@ -1,0 +1,33 @@
+NAGA CITY LOCAL GOVERNANCE KNOWLEDGE BASE — HEALTH, SANITATION, AND PUBLIC SAFETY ORDINANCES
+
+6. HEALTH: VECTOR CONTROL, DENGUE, AND SANITATION
+[Ordinance]: Naga City Health Ordinance No. 2019-011 (Sanitation, Vector Control, and Dengue Prevention)
+- Scope: Search-and-destroy of mosquito breeding sites, residual misting, septic and excrement nuisances, uncollected garbage, and purok-level fever surveillance.
+- Standard Operating Procedure (SOP):
+  * BHW / BHERT inspect the purok within 24 hours of a dengue, lamok, or sanitation report.
+  * Apply larvicidal treatment or coordinate chemical misting with the City Health Office.
+  * Serve a written sanitary abatement notice for udo, orig waste, septic overflow, or stagnant garbage (48-hour compliance).
+  * Refer symptomatic residents to the Barangay Health Station for NS1 testing.
+- Lead Agencies: Barangay Health Workers, BHERT, City Health Office, CENRO.
+- Precedent Reference: "Barangay Health Protocol #HP-015 (Purok Dengue Misting and Sanitation Action)"
+
+7. HEALTH: ANIMAL BITE, RABIES, AND CARCASS DISPOSAL
+[Law]: Republic Act No. 9482 (Anti-Rabies Act of 2007) and City Veterinary protocols
+- Scope: Dog and cat bites, stray ayam/ido without leash or vaccine, and dead-animal carcasses in public spaces.
+- Standard Operating Procedure (SOP):
+  * Contain the site; Barangay Sanitation Workers with PPE respond within 4 to 6 hours for carcasses.
+  * Deep burial with chlorinated lime; do not dump carcasses in estero or kanal.
+  * Refer bite victims immediately to the Animal Bite Treatment Center for anti-rabies vaccine.
+  * Coordinate impounding of unvaccinated stray animals with the City Veterinary Office.
+- Lead Agencies: Barangay Sanitation Committee, City Veterinary Office, City Health Office.
+- Precedent Reference: "Barangay Veterinary Coordination Record #VET-2024-012 (Stray Dog Bite and Anti-Rabies Referral)"
+
+8. SAFETY: EMERGENCY HAZARD, FIRE, AND LIVE WIRE
+[Ordinance]: Barangay Public Safety and Emergency Response Code (BPAT Protocol)
+- Scope: Open excavations, dangling electrical wires, fire, flood, collapse, and armed altercations requiring tanod dispatch.
+- Standard Operating Procedure (SOP):
+  * Mobilize on-duty Tanods / BPAT within 15 minutes.
+  * Secure the perimeter, keep residents away from live wires or fire, and log the blotter.
+  * Escalate injuries, fire, or energized lines to PNP Naga, BFP, CASURECO II, or CDRRMO.
+- Lead Agencies: BPAT, PNP Naga City Police Office, BFP, CDRRMO, CASURECO II.
+- Precedent Reference: "Barangay Public Safety Record #SF-019 (Emergency Hazard Mitigation and Rapid Tanod Response)"

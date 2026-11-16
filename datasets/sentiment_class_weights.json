@@ -1,0 +1,17 @@
+{
+  "class_weight": "balanced",
+  "split_used": "train",
+  "negative_cap": 3000,
+  "minority_target": 3000,
+  "split_ratios": {
+    "train": 0.8,
+    "validation": 0.1,
+    "test": 0.1
+  },
+  "weights": {
+    "Negative": 1.0,
+    "Neutral": 1.0,
+    "Positive": 1.0
+  },
+  "note": "Pass these weights into HuggingFace Trainer via a weighted CrossEntropyLoss."
+}

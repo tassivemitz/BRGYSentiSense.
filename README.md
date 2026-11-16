@@ -12,7 +12,7 @@
 **BRGYSentiSense** is a multilingual and code-switched local governance Decision Support System (DSS) developed for the barangays of Naga City, Camarines Sur. It automates the intake, sentiment analysis, sectoral routing, and precedent-backed recommendation of resident grievances expressed in **Bikol-Naga, Filipino/Tagalog, English, and Taglish/Bikolish**.
 
 Pursuant to partner BLGU Naga validation and statutory requirements:
-- **Certified Realism & Privacy (RA 10173)**: Raw citizen logs are protected from public disclosure. The system was validated by BLGU Naga officials (Realism & Plausibility Score: **4.85 / 5.0**), ensuring zero Personally Identifiable Information (PII) exposure.
+- **Certified Realism & Privacy (RA 10173)**: Raw citizen logs are anonymized on intake (Microsoft Presidio when installed, otherwise local regex masks). Rubric averages and Cohen's κ appear in the Validation tab only when paired ratings exist in the database.
 - **5 Standard Governance Sectors**:
   1. `Health & Sanitation`
   2. `Public Safety`
@@ -21,7 +21,7 @@ Pursuant to partner BLGU Naga validation and statutory requirements:
   5. `Others / General` (Certificates of Indigency, clearances, civic queries)
 - **Model Training Pipeline in Jupyter Notebook (`model_training.ipynb`)**: All model training, fine-tuning, dataset stratification, and evaluation workflows are packaged in `model_training.ipynb` for interactive execution.
 - **Decision Support Structured Triplet**: Generates `(Sentiment, Sector, Context)` for every case and triggers official **KP Form No. 7 (Sumbong ng Maysumbong)** legal drafts under the `Peace & Order` sector.
-- **Community Intervenor Evaluation Rubric**: In-app evaluation instrument tracking Sentiment Accuracy, Sector Correctness, Recommendation Relevance, and System Usability (SUS) on a 1–5 scale with Inter-Rater Reliability ($\kappa = 0.82 \ge 0.70$).
+- **Community Intervenor Evaluation Rubric**: In-app 1–5 scores for Sentiment Accuracy, Sector Correctness, Recommendation Relevance, and System Usability, plus a random 30-case dual-rater pack. κ is computed from stored paired ratings (threshold κ ≥ 0.70).
 
 ---
 
@@ -32,7 +32,6 @@ Pursuant to partner BLGU Naga validation and statutory requirements:
 | **`prototype_main.py`** | MAIN PROTOTYPE (Desktop App with Gateway: Resident & Admin) | `python prototype_main.py` |
 | **`resident_dashboard.py`** | RESIDENT DASHBOARD (Direct Launcher: Citizen Chatbot & Grievance) | `python resident_dashboard.py` |
 | **`admin_dashboard.py`** | ADMIN DASHBOARD (Direct Launcher: BaranGAI DSS & Triage Queue) | `python admin_dashboard.py` |
-| **`web_dashboard.py`** | WEB DASHBOARD (Streamlit Web Browser DSS Companion) | `python -m streamlit run web_dashboard.py` |
 | **`model_training.ipynb`** | TRAINING NOTEBOOK (Jupyter Notebook: mBERT, XLM-R, 5 Sectors) | Open in VS Code / Jupyter and click **"Run All"** |
 
 ---
@@ -54,12 +53,7 @@ python resident_dashboard.py
 python admin_dashboard.py
 ```
 
-### 4. Run the Web Dashboard in Browser
-```powershell
-python -m streamlit run web_dashboard.py
-```
-
-### 5. Model Training (Jupyter Notebook)
+### 4. Model Training (Jupyter Notebook)
 Open [`model_training.ipynb`](file:///f:/BRGYSentiSense/model_training.ipynb) in VS Code or Jupyter Notebook and click **"Run All"**.
 
 ---
@@ -71,7 +65,7 @@ To address real-world deployment constraints in Philippine Local Government Unit
 1. **Research & Benchmarking Tier (`model_training.ipynb`)**:
    - Implements full fine-tuning of deep multilingual transformer architectures: **mBERT** (`bert-base-multilingual-cased` using WordPiece tokenization) and **XLM-RoBERTa** (`xlm-roberta-base` using SentencePiece tokenization).
    - Evaluates performance across the stratified corpus across all 5 municipal sectors.
-   - Computes comparative confusion matrices, per-class F1-scores, Cohen's Kappa inter-rater agreement ($\kappa = 0.82$), and RAGAS retrieval metrics (Faithfulness: 93%, Answer Relevance: 91%, Context Precision: 94%).
+   - Stores Chapter 4 metrics from `results/evaluation_metrics.json` and Table 7 transformer scores from `models/benchmark_report.json` in `model_experiments`. The Validation tab shows those stored values or **Not evaluated**.
 
 2. **Production Edge Deployment Tier (`prototype_main.py` / `barangai.db`)**:
    - Deploys an optimized, high-throughput inference engine pairing calibrated n-gram TF-IDF representations with Multi-Class Logistic Classifiers, a hybrid linguistic rule layer, and a local **ChromaDB vector store**.

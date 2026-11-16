@@ -12,5 +12,6 @@
     "reportMissingImports": "none",
     "reportMissingModuleSource": "none"
   },
-  "cursorpyright.analysis.typeCheckingMode": "off"
+  "cursorpyright.analysis.typeCheckingMode": "off",
+  "git.ignoreLimitWarning": true
 }

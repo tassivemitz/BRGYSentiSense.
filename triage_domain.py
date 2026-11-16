@@ -29,7 +29,7 @@ Vocabulary sources
   * Naga City Health Ordinance No. 2019-011 (Sanitation & Vector Control)
 
 All functions are pure and side-effect free so they can be unit-tested in
-isolation and reused by every front-end (prototype_main.py, web_dashboard.py
+isolation and reused by the Flet prototype (prototype_main.py)
 and the training notebook).
 ================================================================================
 """
@@ -126,29 +126,95 @@ DISPUTE_CONFLICT_TERMS = (
 )
 
 # Hard public-safety hazards - these always outrank a sanitation nuisance.
+# Include Bikol-Naga spellings (suntokan, sundang) used in street reports.
 WEAPON_HAZARD_TERMS = (
     "patalim", "baril", "kutsilyo", "saksak", "sasaksakin", "armas", "rambulan",
-    "suntukan", "naghahamon", "sunog", "apoy", "live wire", "emergency",
+    "suntukan", "suntokan", "suntok", "sundang", "tabak", "tarom", "bolo",
+    "itak", "naghahamon", "hahamon", "hamon nin", "hamon ning",
+    "sunog", "apoy", "live wire", "emergency",
     "inatake", "gumuho", "nahulog", "disaster", "rescue",
 )
 
-# Infrastructure signals - if any of these are present the complaint is a
-# built-environment problem, so the sanitation guardrail must stand down.
-STRONG_INFRA_TERMS = (
+# Road / lighting / utility fixtures. These never belong in Health or civic
+# admin just because the model is unsure.
+FIXTURE_INFRA_TERMS = (
     "street light", "streetlight", "streetlights", "ilaw", "poste", "bumbilya",
-    "pundido", "kuryente", "casureco", "tulay", "lubak", "manhole", "kanal",
-    "estero", "drainage", "declog", "kalsada", "dalan", "tinampo", "tubo",
-    "gripo", "primewater", "irigasyon", "riprap", "baha",
+    "pundido", "kuryente", "casureco", "tulay", "lubak", "manhole",
+    "tubo", "gripo", "primewater", "irigasyon", "pothole",
+)
+
+# Drainage / flood structures. Pig waste in a kanal stays Health; a clogged
+# estero without biohazard stays Infrastructure.
+WATERWAY_INFRA_TERMS = (
+    "kanal", "estero", "drainage", "declog", "baha",
+)
+
+# Built-environment DAMAGE / utility terms. Mere location words such as
+# "kalsada" / "dalan" are not enough: residents also say "videoke sa kalsada".
+STRONG_INFRA_TERMS = FIXTURE_INFRA_TERMS + WATERWAY_INFRA_TERMS
+
+# Darkness / damaged-fixture markers that make an infra ticket a grievance.
+DARK_HAZARD_TERMS = (
+    "madilim", "madulom", "dulom", "iirom", "mag-iirom", "magiirom",
+    "madipisil", "dipisil", "dark", "guba", "sira", "peligroso", "peligro",
+    "delikado", "delikadong",
+)
+
+# Place words that describe WHERE an incident happened, not WHAT is broken.
+INFRA_LOCATION_TERMS = (
+    "kalsada", "dalan", "tinampo", "street", "road", "zone", "purok", "sitio",
+)
+
+# Reckless driving / traffic enforcement — Public Safety, not a broken road.
+TRAFFIC_SAFETY_TERMS = (
+    "kaskas", "nagkakaskas", "nagmokaskas", "speeding", "overspeeding",
+    "over speeding", "reckless", "reckless driving", "counterflow",
+    "naka-counterflow", "walang helmet", "no helmet", "habal-habal",
+    "nagmomotor", "motorista", "mga nagmomotor",
+)
+
+# Illegal / obstructive parking that squeezes walkers or rolling traffic.
+PARKING_OBSTRUCTION_TERMS = (
+    "nakaparada", "naka-parada", "nakaparadang", "naka paradang",
+    "illegal parking", "double parking", "doble park", "parking",
+    "balingasagon", "balingasag", "nakaabang", "nahaharangan",
+)
+
+SCHOOL_ZONE_TERMS = (
+    "eskwelahan", "eskwela", "paaralan", "school", "estudyante", "estudiyante",
+    "students", "klase",
+)
+
+PEDESTRIAN_SAFETY_TERMS = (
+    "naglalakad", "naglakaw", "pedestrian", "jaywalk", "crosswalk",
+    "daanan", "sidewalk", "bangketa", "sadiit",
+)
+
+NOISE_PEACE_TERMS = (
+    "videoke", "karaoke", "ingay", "ribok", "karibokan", "karibok",
+    "curfew", "quiet hours", "hatinggabi", "patugtog", "sound system",
+    "inuman", "nag-iinuman", "nagiinuman", "lasing", "nakainom",
+)
+
+CIVIC_INQUIRY_TERMS = (
+    "clearance", "indigency", "cedula", "certificate", "rekisitos",
+    "requirements", "requirement", "scholarship", "iskolar", "jobseeker",
+    "citizen charter", "barangay id", "brgy id",
+    "paano kumuha", "paano po kumuha", "office hours",
+    "barangay secretary", "front desk",
 )
 
 # Grievance / complaint markers used for sentiment polarity calibration.
 GRIEVANCE_NEGATIVE_TERMS = (
     "reklamo", "irereklamo", "inirereklamo", "ireklamo", "sumbong", "isumbong",
     "patawag", "summon", "summons", "lupon", "utang", "away", "gulo", "alitan",
-    "rambulan", "suntukan", "banta", "threat", "abuso", "perwisyo", "sira",
-    "raot", "pundido", "barado", "delikado", "peligro", "hazard", "ingay",
-    "ribok", "videoke", "magnanakaw", "nakaw", "holdap", "illegal",
+    "rambulan", "suntukan", "suntokan", "sundang", "banta", "threat", "abuso", "perwisyo", "sira",
+    "raot", "pundido", "barado", "delikado", "delikadong", "peligro", "peligroso",
+    "guba", "naputol", "madilim", "madulom", "iirom", "madipisil",
+    "hazard", "ingay",
+    "ribok", "videoke", "karibokan", "curfew", "magnanakaw", "nakaw", "holdap", "illegal",
     "hindi pagbabayad", "dai nagbabayad", "problema", "kwestyon", "husga",
+    "kaskas", "nakaparada", "balingasagon", "sadiit",
 )
 
 # Praise markers that keep an otherwise complaint-adjacent message Positive.
@@ -200,7 +266,35 @@ def build_signals(raw_text: str) -> dict:
     neighbor = _matched_terms(text_lower, NEIGHBOR_DISPUTE_TERMS)
     dispute_conflict = _matched_terms(text_lower, DISPUTE_CONFLICT_TERMS)
     weapons = _matched_terms(text_lower, WEAPON_HAZARD_TERMS)
-    infra = _matched_terms(text_lower, STRONG_INFRA_TERMS)
+    fixture_infra = _matched_terms(text_lower, FIXTURE_INFRA_TERMS)
+    waterway_infra = _matched_terms(text_lower, WATERWAY_INFRA_TERMS)
+    infra = fixture_infra + waterway_infra
+    dark_hazard = _matched_terms(text_lower, DARK_HAZARD_TERMS)
+    traffic = _matched_terms(text_lower, TRAFFIC_SAFETY_TERMS)
+    parking = _matched_terms(text_lower, PARKING_OBSTRUCTION_TERMS)
+    school = _matched_terms(text_lower, SCHOOL_ZONE_TERMS)
+    pedestrian = _matched_terms(text_lower, PEDESTRIAN_SAFETY_TERMS)
+    missing_tanod = bool(re.search(
+        r"\b(wara|wala|walang|dai|dae|no)\b.{0,48}\btanod\b|\btanod\b.{0,48}\b(wara|wala|dai|dae)\b",
+        text_lower,
+    ))
+    motor_context = bool(re.search(
+        r"\b(motor|nagmomotor|tricycle|traysikel|habal-habal|sasakyan)\b",
+        text_lower,
+    ))
+    has_parking_obstruction = bool(parking)
+    has_school_zone_hazard = bool(school) and (
+        bool(traffic) or missing_tanod or motor_context or bool(pedestrian)
+    )
+    has_pedestrian_hazard = bool(pedestrian) and (
+        bool(parking)
+        or _has_term(text_lower, ("delikado", "peligro", "hazard", "sadiit"))
+    )
+    has_road_safety = (
+        bool(traffic) or has_parking_obstruction or has_school_zone_hazard or has_pedestrian_hazard
+    )
+    noise = _matched_terms(text_lower, NOISE_PEACE_TERMS)
+    civic = _matched_terms(text_lower, CIVIC_INQUIRY_TERMS)
     grievance = _matched_terms(text_lower, GRIEVANCE_NEGATIVE_TERMS)
     praise = _matched_terms(text_lower, PRAISE_TERMS)
     has_carcass = bool(carcass) or (
@@ -231,6 +325,19 @@ def build_signals(raw_text: str) -> dict:
         "has_explicit_health_desk": has_explicit_health_desk,
         "weapons": weapons,
         "infra": infra,
+        "fixture_infra": fixture_infra,
+        "waterway_infra": waterway_infra,
+        "dark_hazard": dark_hazard,
+        "traffic": traffic,
+        "parking": parking,
+        "school": school,
+        "pedestrian": pedestrian,
+        "missing_tanod": missing_tanod,
+        "has_parking_obstruction": has_parking_obstruction,
+        "has_school_zone_hazard": has_school_zone_hazard,
+        "has_pedestrian_hazard": has_pedestrian_hazard,
+        "noise": noise,
+        "civic": civic,
         "grievance": grievance,
         "praise": praise,
         "filth_terms": filth_terms,
@@ -238,7 +345,13 @@ def build_signals(raw_text: str) -> dict:
         "has_biohazard": has_biohazard,
         "has_animal_context": bool(animal),
         "has_weapon_hazard": bool(weapons),
+        "has_road_safety": has_road_safety,
         "has_strong_infra": bool(infra),
+        "has_fixture_infra": bool(fixture_infra),
+        "has_waterway_infra": bool(waterway_infra),
+        "has_dark_hazard": bool(dark_hazard),
+        "has_noise_disturbance": bool(noise),
+        "has_civic_inquiry": bool(civic),
         "has_cleaning_request": bool(cleaning),
         "is_sanitation": has_filth,
     }
@@ -249,32 +362,111 @@ def is_sanitation_grievance(raw_text: str) -> bool:
     return build_signals(raw_text)["is_sanitation"]
 
 
+def is_administrative_inquiry(raw_text: str) -> bool:
+    """
+    True for Citizen's Charter / front-desk requests (clearance, indigency, hours).
+
+    Duration phrases such as "pirang linggo" are not Sunday office hours.
+    """
+    text_lower = (raw_text or "").lower()
+    if _has_term(text_lower, CIVIC_INQUIRY_TERMS):
+        return True
+    duration_weeks = bool(re.search(
+        r"\b(pirang|ilang|mga|nang|ng)\s+linggo\b",
+        text_lower,
+    ))
+    office = bool(re.search(
+        r"\b(oras|opisina|open|bukas|hours|schedule|tanggap|secretary|office|"
+        r"front desk|barangay hall)\b",
+        text_lower,
+    ))
+    weekend = bool(re.search(r"\b(sabado|saturday|sunday)\b", text_lower))
+    if office and weekend:
+        return True
+    if office and bool(re.search(r"\blinggo\b", text_lower)) and not duration_weeks:
+        return True
+    return bool(re.search(
+        r"\b(clearance|indigency|cedula|rekisitos|requirement|requirements|"
+        r"scholarship|iskolar|makua|magkuha|proseso)\b",
+        text_lower,
+    ))
+
+
 def calibrate_sector(raw_text: str, sector: str | None) -> tuple[str, str | None]:
     """
-    Force a sanitation complaint onto Health & Sanitation (Naga City Health
-    Ordinance No. 2019-011) unless a weapon hazard or a genuine built-infra
-    problem (streetlight / road / drainage) is the dominant signal.
+    Map a citizen message onto exactly one of the five manuscript sectors:
 
-    Returns (sector, reason) where reason is None when the model is trusted.
+      1. Public Safety
+      2. Peace & Order
+      3. Health & Sanitation
+      4. Public Infrastructure
+      5. Others / General (Administrative Services)
+
+    Earlier rungs win. Fixture damage may correct a wrong Others/Health label,
+    but pig waste in a kanal stays Health, videoke on a street stays Peace,
+    and clearance inquiries stay Administrative Services.
     """
     signals = build_signals(raw_text)
     normalized = sector or SECTOR_GENERAL
+    civic_only = is_administrative_inquiry(raw_text)
 
+    # 1. Public Safety
     if signals["has_weapon_hazard"]:
-        return normalized, None  # Public Safety already handled upstream
-    if signals["has_explicit_lupon"]:
-        return SECTOR_PEACE, "explicit Lupon / patawag request"
+        reason = "weapon/assault hazard: " + ", ".join(signals["weapons"][:4])
+        return SECTOR_SAFETY, reason
+    if signals["has_road_safety"]:
+        bits = (
+            signals["traffic"]
+            + signals["parking"]
+            + signals["school"]
+            + signals["pedestrian"]
+        )
+        reason = "road/traffic/pedestrian safety: " + ", ".join(bits[:4] or ["tanod/school zone"])
+        return SECTOR_SAFETY, reason
+
+    # 2. Health & Sanitation — biohazard/vector outranks a mere kanal/estero word.
     if signals["has_carcass"]:
         return SECTOR_HEALTH, "carcass/dead-animal sanitation"
-    if signals["has_explicit_health_desk"]:
+    if signals["has_explicit_health_desk"] and not civic_only:
         return SECTOR_HEALTH, "explicit health/sanitation desk request"
-    if signals["has_neighbor_dispute"]:
-        return SECTOR_PEACE, "neighbor/boundary dispute (Lupon)"
-    if signals["has_strong_infra"] and not signals["is_sanitation"]:
-        return normalized, None
+    has_health_payload = bool(
+        signals["has_biohazard"] or signals["vector"] or signals["has_carcass"]
+    )
+    if has_health_payload:
+        reason = "sanitation lexicon: " + ", ".join(signals["filth_terms"][:4])
+        return SECTOR_HEALTH, reason
+
+    # 3. Peace & Order
+    if signals["has_noise_disturbance"]:
+        return SECTOR_PEACE, "noise/curfew disturbance: " + ", ".join(signals["noise"][:4])
+    if signals["has_explicit_lupon"]:
+        return SECTOR_PEACE, "explicit Lupon / patawag request"
+
+    # 4. Public Infrastructure — fixtures always; waterways if not a health dump.
+    if signals["has_fixture_infra"] or signals["has_waterway_infra"]:
+        if normalized != SECTOR_INFRA:
+            return SECTOR_INFRA, "built-environment damage: " + ", ".join(signals["infra"][:4])
+        return SECTOR_INFRA, None
+
+    # Remaining sanitation (uncollected garbage, odor) with no canal/fixture.
     if signals["is_sanitation"]:
         reason = "sanitation lexicon: " + ", ".join(signals["filth_terms"][:4])
         return SECTOR_HEALTH, reason
+    if signals["has_neighbor_dispute"]:
+        return SECTOR_PEACE, "neighbor/boundary dispute (Lupon)"
+
+    # 5. Others / General (Administrative Services)
+    incident = (
+        signals["is_sanitation"]
+        or signals["has_strong_infra"]
+        or signals["has_neighbor_dispute"]
+        or signals["has_weapon_hazard"]
+        or signals["has_road_safety"]
+        or signals["has_noise_disturbance"]
+    )
+    if civic_only and not incident:
+        bits = signals["civic"] or ["office hours / front desk"]
+        return SECTOR_GENERAL, "civic document/service inquiry: " + ", ".join(bits[:4])
     return normalized, None
 
 
@@ -286,9 +478,19 @@ def calibrate_sentiment(raw_text: str, sentiment: str | None) -> tuple[str, str 
     signals = build_signals(raw_text)
     current = sentiment or "Neutral"
 
-    if signals["has_filth"] or signals["has_weapon_hazard"]:
+    if signals["has_filth"] or signals["has_weapon_hazard"] or signals["has_road_safety"] or (
+        signals["has_strong_infra"] and signals["has_dark_hazard"]
+    ):
         if current != "Negative":
-            reason = "hazard/filth lexicon: " + ", ".join(signals["filth_terms"][:4] or signals["weapons"][:4])
+            reason = "hazard/filth lexicon: " + ", ".join(
+                signals["filth_terms"][:4]
+                or signals["weapons"][:4]
+                or signals["traffic"][:4]
+                or signals["parking"][:4]
+                or signals["pedestrian"][:4]
+                or signals["dark_hazard"][:4]
+                or signals["infra"][:4]
+            )
             return "Negative", reason
         return current, None
 
@@ -315,6 +517,13 @@ def calibrate_priority(
     current = priority if priority in order else "Low"
 
     if signals["has_weapon_hazard"]:
+        if order[current] < order["Urgent"]:
+            return "Urgent", "weapon/assault hazard upgraded to Urgent"
+        return current, None
+
+    if signals["has_road_safety"]:
+        if order[current] < order["High"]:
+            return "High", "traffic/parking/pedestrian hazard upgraded to High"
         return current, None
 
     if signals["is_sanitation"]:
@@ -322,6 +531,14 @@ def calibrate_priority(
         if order[current] < order[target]:
             reason = f"sanitation payload upgraded to {target}"
             return target, reason
+    if signals["has_strong_infra"] and signals["has_dark_hazard"]:
+        if order[current] < order["High"]:
+            return "High", "dark/damaged public fixture upgraded to High"
+        return current, None
+    if signals["has_noise_disturbance"]:
+        if order[current] < order["Medium"]:
+            return "Medium", "nighttime noise / curfew disturbance upgraded to Medium"
+        return current, None
     return current, None
 
 

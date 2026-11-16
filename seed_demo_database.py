@@ -25,7 +25,11 @@ def main() -> None:
     parser.add_argument(
         "csv_path",
         nargs="?",
-        default="datasets/manuscript_target_corpus_500.csv",
+        default=(
+            "datasets/manuscript_target_corpus_5000.csv"
+            if (Path(__file__).resolve().parent / "datasets/manuscript_target_corpus_5000.csv").exists()
+            else "datasets/manuscript_target_corpus_500.csv"
+        ),
         help="CSV containing raw_text, sector, sentiment and optional prediction fields",
     )
     parser.add_argument("--replace-demo", action="store_true", help="Delete only existing demo rows before seeding")

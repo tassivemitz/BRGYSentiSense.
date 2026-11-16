@@ -121,8 +121,21 @@ URGENT_SIGNALS = [
     "pananakit", "sugod", "dengue", "sundang", "tabak", "pumatay", "gadan", "gadanon", "kalayo",
     "imerhencia", "nalugadan", "aksidente", "hospital", "ospital", "critical", "agaw-buhay", "pulis",
 ]
+FOLDER_TO_SECTOR = {
+    "Health_and_Sanitation": "Health & Sanitation",
+    "Health & Sanitation": "Health & Sanitation",
+    "Public_Infrastructure": "Public Infrastructure",
+    "Public Infrastructure": "Public Infrastructure",
+    "Peace_and_Order": "Peace & Order",
+    "Peace & Order": "Peace & Order",
+    "Public_Safety": "Public Safety",
+    "Public Safety": "Public Safety",
+    "Others_General": "Others / General",
+    "Others / General": "Others / General",
+}
+
 HIGH_SIGNALS = [
-    "away", "ribok", "reklamo", "perwisyo", "raot", "pundido", "barado", "utang", "kasupganan",
+    "away", "ribok", "perwisyo", "raot", "pundido", "barado", "utang", "kasupganan",
     "panlalait", "paninira", "tinakaw", "trespass", "alitan", "panggigipit", "pan-aabala", "banta",
     "mandaraya", "parapanloko", "magnanakaw", "parahabon", "maghabon", "sira", "gulo", "videoke",
     "nag-iingay", "ingay", "baho", "ma'ati", "laboy", "lapa", "pigsa", "kolog", "suka", "gatol",
@@ -141,10 +154,35 @@ NEUTRAL_SIGNALS = [
 ]
 
 
+def strip_kp_boilerplate(text: str) -> str:
+    """Drop KP Form letterhead / jurisdiction clauses that leak the word reklamo."""
+    cleaned = text or ""
+    cleaned = re.sub(
+        r"I/WE,? hereby complain against.*?following manner:\s*",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"An nag\s*dedepensa nag-iistar sa barangay na ini.*?(?:Ciudad kan Naga|City of Naga)\.?",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"THEREFORE, I/WE pray.*",
+        " ",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def determine_sector(for_title: str, complaint_narrative: str, parent_dir: str = "") -> str:
     """Generate a candidate sector label; this is not a gold annotation."""
-    if parent_dir in CLEAN_SECTOR_KEYWORDS:
-        return parent_dir
+    mapped_folder = FOLDER_TO_SECTOR.get(parent_dir, parent_dir)
+    if mapped_folder in CLEAN_SECTOR_KEYWORDS:
+        return mapped_folder
 
     text = f"{for_title} {complaint_narrative}".lower()
     clean_title = re.sub(r"[^a-zA-Z0-9\s]", "", for_title).strip().lower()
@@ -164,7 +202,7 @@ def determine_sector(for_title: str, complaint_narrative: str, parent_dir: str =
 
 def infer_sentiment_and_priority(for_title: str, complaint_narrative: str) -> tuple[str, str]:
     """Generate candidate sentiment and priority labels; neither is verified ground truth."""
-    text = f"{for_title} {complaint_narrative}".lower()
+    text = strip_kp_boilerplate(f"{for_title} {complaint_narrative}").lower()
     if any(signal in text for signal in URGENT_SIGNALS):
         return "Negative", "Urgent"
     if any(signal in text for signal in HIGH_SIGNALS):
@@ -173,7 +211,7 @@ def infer_sentiment_and_priority(for_title: str, complaint_narrative: str) -> tu
         return "Positive", "Low"
     if any(signal in text for signal in NEUTRAL_SIGNALS):
         return "Neutral", "Low"
-    return "Neutral", "Medium"
+    return "Negative", "Medium"
 
 
 def preannotate_text(raw_text: str, for_title: str = "", parent_dir: str = "") -> dict[str, str]:
@@ -221,10 +259,11 @@ def parse_summons_pdf_file(args):
         complaint = complaint_match.group(1).strip() if complaint_match else ""
         complaint = re.sub(r"_+", "", complaint).strip()
         narrative = re.split(
-            r"\n\s*4\.\s*(?:Huli ta|Dahil|Huli pan|Sapagkat)",
+            r"\n\s*4\.\s*(?:Huli ta|Dahil|Huli pan|Sapagkat|An nag)",
             complaint,
             flags=re.IGNORECASE,
         )[0].strip() or complaint
+        narrative = strip_kp_boilerplate(narrative)
         training_text = narrative or full_text
         pdf_path = Path(pdf_path_str)
         weak_labels = preannotate_text(training_text, for_title, pdf_path.parent.name.strip())

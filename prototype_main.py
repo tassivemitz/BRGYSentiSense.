@@ -1,17 +1,43 @@
+# BRGYSentiSense build: production-clean + Flet 1.0 profile picker fix
 import os
 import sys
+import asyncio
+import base64
+from pathlib import Path
 
-# Streamlit runtime compatibility redirect:
-# If mistakenly invoked via 'streamlit run prototype_main.py', redirect execution to web_dashboard.py
-if any("streamlit" in arg for arg in sys.argv) or "STREAMLIT_SERVER_PORT" in os.environ:
+# Global UI scale for readability on desktop and larger displays.
+UI_SCALE = 1.18
+
+def ui(value):
+    """Scale visual dimensions while keeping layout logic readable."""
+    return round(float(value) * UI_SCALE, 1)
+
+
+
+def _load_local_env():
+    """Load simple KEY=VALUE pairs from a project-local .env file.
+
+    Existing environment variables always win, and values are never printed.
+    This keeps optional Barangay Decision Support System runtime settings outside source code.
+    """
+    env_path = Path(__file__).resolve().parent / ".env"
+    if not env_path.is_file():
+        return
     try:
-        import runpy
-        import streamlit as st  # type: ignore
-        web_file = os.path.join(os.path.dirname(__file__), "web_dashboard.py")
-        runpy.run_path(web_file, run_name="__main__")
-        st.stop()
-    except Exception:
-        pass
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except Exception as exc:
+        print(f"[ENV WARNING] Could not read .env: {exc}", flush=True)
+
+
+_load_local_env()
 
 import warnings
 warnings.filterwarnings("ignore", category=UserWarning)
@@ -20,51 +46,32 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 import re
 import json
-import base64
 import random
 import sqlite3
-from pathlib import Path
 from datetime import datetime
 
 # Suppress Hugging Face parallelism and symlink warnings
 os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
-import flet as ft  # type: ignore # pyrefly: ignore[missing-import]
-from rag_service import generate_action_plan
-from triage_domain import calibrate_triage, HEALTH_SANITATION_KEYWORDS
+import threading
+import flet as ft
+from rag_service import generate_action_plan, set_query_engine
+from triage_domain import (
+    HEALTH_SANITATION_KEYWORDS,
+    NOISE_PEACE_TERMS,
+    WEAPON_HAZARD_TERMS,
+    TRAFFIC_SAFETY_TERMS,
+    PARKING_OBSTRUCTION_TERMS,
+    SCHOOL_ZONE_TERMS,
+    PEDESTRIAN_SAFETY_TERMS,
+    build_signals,
+    calibrate_triage,
+    is_administrative_inquiry,
+)
+from pii_anonymizer import anonymize_text, engine_status as pii_engine_status
 import database
-
-try:
-    import joblib
-except ImportError:
-    joblib = None
-
-
-# Authentication helper functions
-def authenticate_user(username: str, password: str) -> dict | None:
-    """Authenticate user using the database layer."""
-    return database.authenticate_user(username, password)
-
-
-def register_user(username: str, password: str, role: str = 'resident',
-                  full_name: str = '', designation: str = '',
-                  admin_token: str = None) -> bool:
-    """Register a new user with role-based access control."""
-    # Developer token for admin roles - in production this should be stored securely
-    DEVELOPER_TOKEN = "ALFONSO_DEV_TEAM_2026"  # This would come from environment variables in prod
-
-    # Security check: require valid developer token for official / superadmin roles
-    if role in ("admin", "super_admin", "superadmin"):
-        if not admin_token or admin_token != DEVELOPER_TOKEN:
-            return False
-
-    return database.register_user(username, password, role, full_name, designation, admin_token)
-
-
-def update_user_profile(user_id: int, **kwargs) -> bool:
-    """Update user profile using the database layer."""
-    return database.update_user_profile(user_id, **kwargs)
+import inference_runtime as ir
 
 try:
     import chromadb  # type: ignore
@@ -87,7 +94,6 @@ def init_rag_engine():
     vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
 
-    # BGE-M3: Multilingual embedding model for Bikol/Filipino/Tagalog semantic search
     embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-m3")
     llm = Ollama(model="llama3", request_timeout=120.0)
 
@@ -99,216 +105,100 @@ def init_rag_engine():
 
 
 query_engine = None
-if os.environ.get("BRGY_INIT_RAG", "").strip().lower() in ("1", "true", "yes"):
+
+def _boot_rag_engine():
+    global query_engine
+    flag = os.environ.get("BRGY_INIT_RAG", "auto").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        print("[INFO] LlamaIndex RAG boot skipped", flush=True)
+        return
     try:
         query_engine = init_rag_engine()
+        set_query_engine(query_engine)
+        print("[OK] LlamaIndex + Llama 3 query engine ready", flush=True)
     except (Exception, KeyboardInterrupt) as _rag_err:
-        print(f"[WARN] RAG engine unavailable, continuing without it: {_rag_err}")
+        print(f"[WARN] RAG engine unavailable, using retrieval templates: {_rag_err}", flush=True)
         query_engine = None
+
+threading.Thread(target=_boot_rag_engine, daemon=True, name="boot-rag").start()
 
 # ==========================================
 # 2. TRAINED NLP MODELS (Sector, Priority, Sentiment)
 # ==========================================
 MODELS_DIR = Path(os.path.dirname(os.path.abspath(__file__))) / "models"
-sector_model = None
-priority_model = None
-sentiment_model = None
-language_model = None
-
-if joblib is not None:
-    # Priority classifier
-    for _prio_candidate in ["priority_classifier.pkl", "priority_clf.pkl"]:
-        _p = MODELS_DIR / _prio_candidate
-        if _p.exists():
-            try:
-                _cand = joblib.load(_p)
-                _cand.predict(["test"])
-                priority_model = _cand
-                break
-            except Exception:
-                pass
-
-    # Sentiment classifier
-    _p_sent = MODELS_DIR / "sentiment_clf.pkl"
-    if _p_sent.exists():
-        try:
-            _cand = joblib.load(_p_sent)
-            _cand.predict(["test"])
-            sentiment_model = _cand
-        except Exception:
-            pass
-
-    # Language classifier (Trained on Table 1 Multilingual Corpus: Bikol-Naga, Tagalog, English, Taglish/Bikolish)
-    _p_lang = MODELS_DIR / "language_classifier.pkl"
-    if _p_lang.exists():
-        try:
-            _cand = joblib.load(_p_lang)
-            _cand.predict(["test"])
-            language_model = _cand
-        except Exception:
-            pass
-
-class TransformerSectorClassifier:
-    def __init__(self, model, tokenizer, torch_module, device):
-        self.model = model
-        self.tokenizer = tokenizer
-        self.torch = torch_module
-        self.device = device
-
-    def _probabilities(self, texts):
-        inputs = self.tokenizer(
-            list(texts),
-            truncation=True,
-            padding=True,
-            max_length=128,
-            return_tensors="pt"
-        ).to(self.device)
-        with self.torch.inference_mode():
-            logits = self.model(**inputs).logits
-            return self.torch.softmax(logits, dim=-1).cpu().numpy()
-
-    def predict_proba(self, texts):
-        return self._probabilities(texts)
-
-    def predict(self, texts):
-        probabilities = self._probabilities(texts)
-        id2label = self.model.config.id2label
-        return [
-            id2label.get(int(class_id), id2label.get(str(int(class_id)), str(class_id)))
-            for class_id in probabilities.argmax(axis=-1)
-        ]
-
-
-_app_dir = Path(os.path.dirname(os.path.abspath(__file__)))
-_transformer_model_dirs = [
-    root / "hpc_transformer_models" / model_name
-    for model_name in ("XLM-RoBERTa", "mBERT")
-    for root in (_app_dir, _app_dir.parent)
-]
-_transformer_model_dir = next(
-    (path for path in _transformer_model_dirs if (path / "config.json").is_file()),
-    None
-)
-if _transformer_model_dir is not None:
-    try:
-        import torch
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer
-
-        _transformer_device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        _transformer_tokenizer = AutoTokenizer.from_pretrained(
-            _transformer_model_dir, local_files_only=True
-        )
-        _transformer_model = AutoModelForSequenceClassification.from_pretrained(
-            _transformer_model_dir, local_files_only=True
-        ).to(_transformer_device)
-        _transformer_model.eval()
-        sector_model = TransformerSectorClassifier(
-            _transformer_model, _transformer_tokenizer, torch, _transformer_device
-        )
-        print(f"[OK] Loaded transformer sector model from {_transformer_model_dir}")
-    except Exception as _transformer_load_error:
-        print(f"[WARN] Could not load local transformer model: {_transformer_load_error}")
+LOAD_DEEP_TRANSFORMER = ir.should_load_transformer()
+sector_model = ir.sector_model
+priority_model = ir.priority_model
+sentiment_model = ir.sentiment_model
+language_model = ir.language_model
 
 # ==========================================
 # 3. PERSISTENT STORAGE (SQLite)
 # ==========================================
-import database
-
 DB_PATH = str(database.DB_PATH)
-
 
 def get_db():
     return database.get_connection()
-
 
 def init_db():
     database.init_db()
 
 # 5 Governance Sectors aligned with Chapter 3 Table 1 & Page 25 Schema
 SECTOR_KEYWORDS = {
-    "Health & Sanitation": [
-        # vector control & infectious disease
-        "dengue", "mosquito", "lamok", "misting", "fogging", "larvicidal", "breeding",
-        "stagnant", "gulong", "tires", "vector", "leptospirosis", "cholera", "typhoid",
-        "lagnat", "fever", "impeksyon", "infection", "helang", "sakit", "pagsuka",
-        "diarrhea", "rabies", "kagat", "ido", "idu", "ayam", "aso", "stray",
-        # clinics, medicines, health workers
-        "bhw", "bhert", "clinic", "klinika", "medicine", "gamot", "bulong", "hospital",
-        "ospital", "doktor", "nurse", "midwife", "bakuna", "vaccine", "syringe",
-        "hiringgilya", "health center", "health station", "barangay clinic", "medical",
-        # waste, odor, sewage, sanitation ordinance
-        "sanitation", "septic", "waste", "basura", "garbage", "tambak", "dump",
-        "compost", "plastic", "fumes", "dumi", "maruming", "parong", "amoy", "odor",
-        "stench", "umaapaw", "mag-awas", "overflow", "sewage", "sewer", "cesspool",
-        "latrine", "palikuran", "toilet", "kontaminado", "contaminated", "magkalat",
-        "uncollected", "open dumping", "solid waste", "mrf", "linigon", "udo", "bata", "mabata"
-    ],
     "Public Infrastructure": [
-        # roads, bridges, lighting
-        "road", "street", "karsada", "kalsada", "dalan", "tinampo", "lubak", "pothole",
-        "sidewalk", "bangketa", "tulay", "bridge", "manhole", "asphalt", "semento",
-        "light", "streetlight", "poste", "bumbilya", "pundido", "ilaw", "madilim",
-        "lamppost", "transformer",
-        # drainage, water, power utilities (Naga)
-        "drainage", "kanal", "declog", "barado", "baradong", "clogged", "estero",
-        "imburnal", "culvert", "water", "tubig", "pipe", "tubo", "gripo",
-        "primewater", "casureco", "kuryente", "brownout", "outage", "powerline",
-        "power line", "linya", "buminagting", "kawaran",
-        # property landmarks / obstruction of lines
-        "raot", "sirang", "infrastructure", "muhon", "landmark", "harigi",
-        "haligi", "madilim", "madilom",
+        "street light", "streetlight", "streetlights", "ilaw", "poste", "bumbilya", "pundido",
+        "tulay", "raot", "lubak", "manhole", "sira ang kalsada", "sira na kalsada",
+        "kanal", "barado", "estero", "drainage", "declog", "tubig", "tubo", "gripo",
+        "primewater", "casureco", "kuryente"
     ],
     "Public Safety": [
-        # hazards, fire, flood, collapse, excavation
-        "hazard", "electrical", "wire", "live wire", "kislap", "fire", "sunog", "apoy",
-        "kalayo", "flood", "baha", "accident", "aksidente", "peligro", "delikado",
-        "emergency", "imerhencia", "rescue", "bumbero", "disaster", "excavation",
-        "buho", "bangin", "gumuho", "guho", "landslide", "nahulog", "collapse",
-        "collapsed", "caution", "riprap", "kemikal", "chemical", "imbakan",
-        "electrocution", "explosion", "putok", "lpg", "drowning", "nalunod",
-        # weapons, injuries, threats, reckless driving
-        "baril", "patalim", "saksak", "sundang", "tabak", "kutsilyo", "armas",
-        "suntok", "pasa", "lugad", "nalugadan", "dugo", "pananakit", "sugod",
-        "lagari", "batuta", "banta", "threat", "threats", "duel", "maltreatment",
-        "reckless", "sagasa", "bangga", "mabangga", "paputok", "checkpoint",
-        "physical injuries", "attempted murder",
+        "sunog", "apoy", "emergency", "salog", "riprap", "hazard", "live wire", "kislap",
+        "excavation", "bangin", "gumuho", "nahulog", "disaster", "rescue", "patalim", "baril",
+        "banta", "sasaksakin", "delikado", "peligro", "checkpoint", "armas", "kutsilyo", "saksak",
+        "sundang", "tabak", "tarom", "bolo", "itak", "suntokan", "suntukan", "suntok", "naghahamon"
+    ],
+    "Health & Sanitation": [
+        "dengue", "lamok", "fogging", "misting", "gadan", "patay", "bangkay", "rabies",
+        "kagat", "ido", "idu", "ayam", "sakit", "gamot", "bulong", "ospital", "clinic",
+        "klinika", "health center", "health station", "bakuna", "doktor", "nurse", "bhw", "bhert",
+        "septic", "amoy", "parong", "hiringgilya", "larvicidal", "basura", "compost"
     ],
     "Peace & Order": [
-        # noise, intoxication, public disturbance
-        "noise", "ingay", "ribok", "videoke", "karaoke", "curfew", "quiet hours",
-        "altercation", "away", "inuman", "lasing", "nakainom", "drunk", "rambulan",
-        "gulo", "suntukan", "sigawan", "kurahaw", "pigkurahaw", "alarms",
-        "scandal", "disturbance",
-        # defamation, rumors, honor, online harm
-        "paninirang-puri", "tsismis", "chismis", "alitan", "kasupganan", "panlalait",
-        "paninira", "defamation", "libel", "slander", "intriga", "honor",
-        "reputasyon", "dangog", "pinahiya", "palsipikado", "bareta", "fake news",
-        "social media", "pekeng", "publication", "utterances",
-        # trespass, coercion, neighbor disputes (non-letterhead)
-        "trespass", "coercion", "panggigipit", "harassment", "sugal",
-        "kapitbahay", "kataid", "bakod", "boundary", "lote", "hangganan",
-        "encroachment", "usurpation", "border", "patawag", "lupon",
+        "videoke", "karaoke", "ingay", "ribok", "karibokan", "karibok", "curfew",
+        "tanod", "bpat", "lasing", "nakainom", "inuman", "nag-iinuman",
+        "away", "rambulan", "gulo", "suntukan", "magnanakaw", "nakaw", "nanloloob", "holdap",
+        "summon", "summons", "patawag", "lupon", "kp form 7", "kp form 9", "kp form",
+        "kapitbahay", "kataid", "irereklamo", "inirereklamo", "ireklamo", "reklamo sa",
+        "ipabarangay", "ipa-barangay", "alitan", "sumbong", "utang", "paninirang-puri",
+        "tsismis", "chismis", "paninira", "bakod", "lote", "boundary", "hangganan",
+        "areglo", "katarungan", "kasunduan"
     ],
     "Others / General": [
-        # frontline barangay services (not KP letterhead)
-        "citizen charter", "indigency", "clearance", "certificate", "residency",
-        "cedula", "scholarship", "front desk", "inquiry", "jobseeker", "assistance",
-        "ayuda", "schedule", "requirements", "opisina", "transaksyon", "padrino",
-        # money, checks, estafa, theft, documents
-        "utang", "tseke", "pera", "kwarta", "cash", "hiniram", "binabayaran",
-        "pondo", "promissory", "estafa", "swindling", "deceit", "theft", "tinakaw",
-        "nakaw", "fencing", "mortgaged", "collection", "bounced",
-        "fictitious", "false certificate", "insignia", "seduction",
-        "lasciviousness", "unlawful arrest",
+        "indigency", "certificate", "clearance", "cedula", "scholarship", "charter",
+        "inquiry", "schedule", "requirements", "rekisitos", "first time jobseeker", "jobseeker", "front desk",
+        "padrino", "residency", "transaksyon", "ayuda", "assembly", "opisina"
     ]
 }
 
-# Extend Health & Sanitation with the curated Bikol-Naga sanitation lexicon
-# (e.g. "udo" = excrement, "palinigan" = to have cleaned, "orig" = pig) so the
-# hybrid keyword guardrails recognise low-resource sanitation vocabulary the
-# trained models never saw.
+# Bikol-Naga sanitation lexicon (udo, orig, palinigan, mabataon) so keyword
+# routing does not lose to a lone neighbor word such as "kataid".
 SECTOR_KEYWORDS["Health & Sanitation"] = list(dict.fromkeys(
     SECTOR_KEYWORDS["Health & Sanitation"] + list(HEALTH_SANITATION_KEYWORDS)
+))
+SECTOR_KEYWORDS["Peace & Order"] = list(dict.fromkeys(
+    SECTOR_KEYWORDS["Peace & Order"] + list(NOISE_PEACE_TERMS)
+))
+SECTOR_KEYWORDS["Public Safety"] = list(dict.fromkeys(
+    SECTOR_KEYWORDS["Public Safety"]
+    + [
+        w for w in WEAPON_HAZARD_TERMS
+        if w not in ("sunog", "apoy", "live wire", "emergency", "disaster", "rescue")
+    ]
+    + list(TRAFFIC_SAFETY_TERMS)
+    + list(PARKING_OBSTRUCTION_TERMS)
+    + list(SCHOOL_ZONE_TERMS)
+    + list(PEDESTRIAN_SAFETY_TERMS)
+    + ["tricycle", "traysikel", "sasakyan"]
 ))
 
 def normalize_sector(sec: str | None) -> str:
@@ -326,23 +216,9 @@ def normalize_sector(sec: str | None) -> str:
         return "Others / General"
     return "Others / General"
 
-NEGATIVE_WORDS = [
-    "wala", "sira", "baho", "delikado", "peligro", "sobra",
-    "matagal na", "puro", "nakakatakot", "nakakaabot", "matiis",
-    "lubak", "dilim", "dae", "dai",
-    "mahirap", "marumi", "masama", "hindi maganda", "problema",
-    "nakakapagod", "nakakainis", "nakababahala", "mabagal",
-    "hindi maayos", "kulang", "nagkasira", "mabigat", "hindi kaaya-aya",
-    "pagkabalisa", "alanganin", "nakakahiya", "nababahala"
-]
-POSITIVE_WORDS = [
-    "salamat", "maayos", "maganda", "okay na", "nagpapasalamat",
-    "mabilis", "linis", "marhay", "mabalos",
-    "magaling", "masaya", "mapagkakatiwalaan", "mahusay",
-    "maginhawa", "malinis", "komportable", "payapa", "nagtutulungan",
-    "maunawaan", "saya", "kapaki-pakinabang", "matibay", "matino",
-    "matulungin", "magaan", "tama", "siyempre", "bueno", "matagumpay"
-]
+NEGATIVE_WORDS = ["wala", "sira", "baho", "delikado", "peligro", "sobra",
+                   "matagal na", "puro", "nakakatakot", "nakakaabot", "matiis", "lubak", "dilim", "dae", "dai"]
+POSITIVE_WORDS = ["salamat", "maayos", "maganda", "okay na", "nagpapasalamat", "mabilis", "linis", "marhay", "mabalos"]
 
 PRECEDENT_MAP = {
     "Public Infrastructure": "Barangay Infrastructure Maintenance Protocol & Solid Waste Management Act (RA 9003)",
@@ -407,9 +283,9 @@ def detect_language(text: str) -> str:
     eng_matches = sum(1 for w in words if w in english_markers)
 
     # 1. Primary: Use trained Machine Learning Language Classifier (98.8% Accuracy)
-    if language_model is not None:
+    if ir.language_model is not None:
         try:
-            pred_lang = str(language_model.predict([text])[0])
+            pred_lang = str(ir.language_model.predict([text])[0])
             if pred_lang in ("Bikol-Naga", "Tagalog/Filipino", "English", "Taglish/Bikolish"):
                 return pred_lang
         except Exception:
@@ -424,7 +300,7 @@ def detect_language(text: str) -> str:
         return "Bikol-Naga"
     if fil_matches > bikol_matches and fil_matches > eng_matches:
         return "Tagalog/Filipino"
-    if eng_matches > bikol_matches and eng_matches > fil_matches:
+    if eng_matches > 0:
         return "English"
 
     return "Bikol-Naga"
@@ -449,10 +325,13 @@ def analyze_message_intent(text: str) -> dict:
     if any(g in text_lower for g in gratitude) and len(clean_words) <= 4:
         return {"intent": "gratitude"}
 
-    # Administrative Inquiries (Clearance, Indigency, Requirements)
-    inquiry_words = ["clearance", "certificate", "indigency", "cedula", "requirements", "paano kumuha", "schedule", "oras", "tanggap", "proseso"]
-    has_active_grievance = any(k in text_lower for sec in ["Public Infrastructure", "Public Safety", "Health & Sanitation", "Peace & Order"] for k in SECTOR_KEYWORDS[sec])
-    if any(w in text_lower for w in inquiry_words) and not has_active_grievance:
+    # Administrative inquiries (documents, hours, IDs) — not incident reports
+    has_active_grievance = any(
+        re.search(r"\b" + re.escape(k) + r"\b", text_lower)
+        for sec in ["Public Infrastructure", "Public Safety", "Health & Sanitation", "Peace & Order"]
+        for k in SECTOR_KEYWORDS[sec]
+    )
+    if is_administrative_inquiry(text_lower) and not has_active_grievance:
         return {"intent": "inquiry"}
 
     # Conversational open-ended help requests & banter (prevent false complaint filing)
@@ -492,11 +371,141 @@ def analyze_message_intent(text: str) -> dict:
     return {"intent": "complaint"}
 
 
+def _is_service_inquiry(text_lower: str) -> bool:
+    return is_administrative_inquiry(text_lower)
+
+
+def build_inquiry_reply(text: str) -> dict:
+    """Return a topic-specific service answer. Hall name stays generic until configured."""
+    t = (text or "").lower()
+    wants_hours = bool(re.search(
+        r"\b(sabado|saturday|sunday|linggo|oras|hours|opisina|secretary|tanggapan|bukas|open)\b",
+        t,
+    ))
+    wants_id = bool(
+        re.search(r"\b(barangay id|brgy id)\b", t)
+        or (re.search(r"\bid\b", t) and "barangay" in t)
+    )
+    wants_clearance = "clearance" in t
+    wants_indigency = "indigency" in t or "scholarship" in t or "iskolar" in t
+    wants_docs = wants_clearance or wants_indigency
+
+    hall = "the Barangay Hall"
+    desk = "the Barangay Secretary / front desk"
+    hours_line = "Regular hours: Monday – Friday, 8:00 AM – 5:00 PM"
+    weekend_line = "Saturday and Sunday: usually closed for regular transactions unless a special schedule is posted"
+    req_line = "Common requirements: valid government ID (if available), Cedula, and proof of residency"
+
+    if wants_hours and not wants_docs:
+        bullets = [
+            f"Location: {hall} front desk",
+            hours_line,
+            weekend_line,
+            f"{desk} follows the same weekday hours; confirm on-site if you need a specific officer.",
+        ]
+        if wants_id:
+            bullets.append(
+                "Barangay ID is requested at the front desk during regular hours. "
+                "Bring proof of residency and 1×1 / 2×2 photos if required."
+            )
+        return {
+            "title": "Barangay Hall hours",
+            "intro": "Default walk-in schedule (confirm at the front desk if a special day is posted):",
+            "details": "\n".join(f"• {b}" for b in bullets),
+            "footer": "If you need a document instead, ask about Barangay Clearance, Certificate of Indigency, or Barangay ID.",
+        }
+
+    if wants_id and not wants_docs:
+        return {
+            "title": "Barangay ID",
+            "intro": f"Barangay ID requests are processed at {desk}.",
+            "details": "\n".join(f"• {b}" for b in [
+                f"Location: {hall} front desk",
+                hours_line,
+                weekend_line,
+                "Typically bring proof of residency and 1×1 / 2×2 photos. Staff will confirm the current checklist.",
+            ]),
+            "footer": "If you would like to file a complaint or incident report, type the details below.",
+        }
+
+    if wants_indigency and wants_clearance:
+        return {
+            "title": "Barangay Clearance and Certificate of Indigency",
+            "intro": f"Both documents are requested at {desk}.",
+            "details": "\n".join(f"• {b}" for b in [
+                f"Location: {hall} front desk",
+                hours_line,
+                req_line,
+                "Certificate of Indigency for scholarship: state the school or program so staff can note the purpose on the certificate.",
+                "Barangay Clearance: usually for employment, school, or local transactions; processing follows the barangay citizen’s charter.",
+            ]),
+            "footer": "If you would like to file a complaint or incident report, type the details below.",
+        }
+
+    if wants_indigency:
+        return {
+            "title": "Certificate of Indigency",
+            "intro": f"Request this at {desk}. Mention if it is for scholarship, medical, or other assistance.",
+            "details": "\n".join(f"• {b}" for b in [
+                f"Location: {hall} front desk",
+                hours_line,
+                req_line,
+                "Bring any school or agency form that must be attached to the certificate.",
+            ]),
+            "footer": "If you would like to file a complaint or incident report, type the details below.",
+        }
+
+    if wants_clearance:
+        return {
+            "title": "Barangay Clearance",
+            "intro": f"Barangay Clearance is issued at {desk}.",
+            "details": "\n".join(f"• {b}" for b in [
+                f"Location: {hall} front desk",
+                hours_line,
+                req_line,
+            ]),
+            "footer": "If you would like to file a complaint or incident report, type the details below.",
+        }
+
+    return {
+        "title": "Barangay services and inquiries",
+        "intro": f"For documents and other official transactions at {hall}:",
+        "details": "\n".join(f"• {b}" for b in [
+            "Location: Barangay Hall front desk",
+            hours_line,
+            weekend_line,
+            req_line,
+        ]),
+        "footer": "Ask about a specific document or schedule, or type a complaint below to log a case.",
+    }
+
+
+def make_inquiry_reply_column(
+    payload: dict | None = None,
+    *,
+    text_dark: str = "#0F172A",
+    text_muted: str = "#64748B",
+    border: str = "#E2E8F0",
+    accent: str = "#2F5DA8",
+) -> ft.Control:
+    data = payload or build_inquiry_reply("")
+    return ft.Column([
+        ft.Text(data.get("title") or "Barangay services and inquiries", size=ui(12.5), color=text_dark, weight="bold"),
+        ft.Divider(color=border, height=ui(6)),
+        ft.Text(data.get("intro") or "", size=ui(11), color=text_muted, weight="bold"),
+        ft.Text(data.get("details") or "", size=ui(10.5), color=text_muted),
+        ft.Container(height=ui(3)),
+        ft.Text(data.get("footer") or "", size=ui(11), color=accent, italic=True),
+    ], spacing=3)
+
+
 def classify_complaint(raw_text: str) -> dict:
+    scrub = anonymize_text(raw_text)
+    raw_text = scrub["text"]
     text = raw_text.lower()
     used_ml_sector = False
     used_ml_sentiment = False
-    confidence_val = random.randint(91, 96)
+    confidence_val = 50
 
     # 1. Language Detection
     language = detect_language(raw_text)
@@ -504,12 +513,13 @@ def classify_complaint(raw_text: str) -> dict:
     # 2. Sector Classification with Hybrid Validation & Safety-First Guardrails
     sector = None
     ml_sec_prob = 0.0
-    if sector_model is not None:
+    live_sector_model = ir.sector_model
+    if live_sector_model is not None:
         try:
-            raw_sec_pred = str(sector_model.predict([raw_text])[0])
+            raw_sec_pred = str(live_sector_model.predict([raw_text])[0])
             sector = normalize_sector(raw_sec_pred)
-            if hasattr(sector_model, "predict_proba"):
-                probs = sector_model.predict_proba([raw_text])[0]
+            if hasattr(live_sector_model, "predict_proba"):
+                probs = live_sector_model.predict_proba([raw_text])[0]
                 ml_sec_prob = float(max(probs))
             used_ml_sector = True
         except Exception:
@@ -527,55 +537,39 @@ def classify_complaint(raw_text: str) -> dict:
 
     best_kw_sec = max(sector_scores, key=sector_scores.get) if max(sector_scores.values()) > 0 else None
 
-    # SAFETY-FIRST DOMAIN GUARDRAILS (explicit resident request beats ML).
-    has_weapons = bool(re.search(r'\b(patalim|baril|kutsilyo|saksak|sasaksakin|armas|rambulan|suntukan|naghahamon|sunog|apoy)\b', text))
-    has_lupon = bool(re.search(
-        r'\b(lupon|patawag|magpatawag|tagapamayapa|kp form|katarungang pambarangay)\b',
-        text
-    )) or ("magpa patawag" in text)
-    has_health_desk = bool(re.search(
-        r'\b(health committee|sanitation committee|city health|barangay health|'
-        r'health center|health station|bhw|bhert)\b',
-        text
+    # SAFETY-FIRST DOMAIN GUARDRAILS:
+    signals = build_signals(raw_text)
+    has_weapons = signals["has_weapon_hazard"]
+    has_health_hazard = bool(re.search(
+        r'\b(dengue|lamok|fogging|misting|larvicidal|rabies|kagat|gadan|'
+        r'patay|bangkay|hiringgilya|septic|udo|udu|mabataon|mabata|parong)\b',
+        text,
     ))
-    has_carcass = bool(re.search(
-        r'\b(carcass|bangkay|gadan|dead dog|dead cat|dead animal)\b', text
-    )) or (
-        bool(re.search(r'\b(dead|gadan|patay)\b', text))
-        and bool(re.search(r'\b(dog|aso|ido|idu|ayam|cat|hayop|animal)\b', text))
+    has_videoke_dispute = signals["has_noise_disturbance"] or bool(re.search(
+        r'\b(alitan|lupon|patawag|kp form|utang)\b',
+        text,
+    ))
+    has_road_safety = bool(signals.get("has_road_safety"))
+    # Damage/utility only. "sa kalsada" is a location, not a road-repair ticket.
+    has_infra = bool(signals.get("has_strong_infra")) and not has_road_safety
+    is_civic_inquiry = is_administrative_inquiry(raw_text) and not (
+        has_weapons or has_health_hazard or has_videoke_dispute or has_infra or has_road_safety
     )
-    has_health_hazard = has_carcass or has_health_desk or bool(re.search(
-        r'\b(dengue|lamok|fogging|misting|larvicidal|rabies|kagat|hiringgilya|septic|'
-        r'nangangamoy|mabaho|basura|garbage|udo|hayop)\b',
-        text
-    ))
-    has_videoke = bool(re.search(r'\b(videoke|karaoke|ingay|ribok|hatinggabi|speaker)\b', text))
-    has_neighbor_dispute = bool(re.search(
-        r'\b(kapitbahay|kataid|bakod|boundary|lote|hangganan|border)\b', text
-    )) and bool(re.search(r'\b(away|alitan|irereklamo|ireklamo|sumbong|patawag|lupon|dispute)\b', text))
-    has_lighting = bool(re.search(
-        r'\b(street light|streetlight|ilaw|poste|bumbilya|pundido|haligi|kuryente|madilim|madilom)\b',
-        text
-    ))
-    has_infra = has_lighting or bool(re.search(
-        r'\b(tubo|gripo|kalsada|dalan|tinampo|lubak|kanal|drainage|declog|manhole|'
-        r'baha|estero|tulay|bridge|pothole|road)\b',
-        text
-    ))
 
-    if has_weapons:
+    if has_weapons or has_road_safety:
         sector = "Public Safety"
-    elif has_lupon and not has_weapons:
-        sector = "Peace & Order"
-    elif has_carcass or has_health_desk or (has_health_hazard and not has_lighting):
+    elif has_health_hazard:
         sector = "Health & Sanitation"
-    elif has_videoke or has_neighbor_dispute:
+    elif has_videoke_dispute:
         sector = "Peace & Order"
-    elif has_infra and not has_weapons:
+    elif is_civic_inquiry:
+        sector = "Others / General"
+    elif has_infra:
         sector = "Public Infrastructure"
-    elif best_kw_sec and sector_scores[best_kw_sec] >= 2 and (ml_sec_prob < 0.70 or sector != best_kw_sec):
+    elif best_kw_sec and sector_scores[best_kw_sec] >= 3 and ml_sec_prob < 0.45:
+        # Strong lexicon only; do not let a weak keyword veto the trained models.
         sector = best_kw_sec
-    elif not sector or (ml_sec_prob < 0.60 and best_kw_sec and sector_scores[best_kw_sec] > 0):
+    elif not sector or (ml_sec_prob < 0.40 and best_kw_sec and sector_scores[best_kw_sec] > 0):
         sector = best_kw_sec if best_kw_sec else (sector or "Others / General")
     elif not sector:
         sector = "Others / General"
@@ -585,18 +579,24 @@ def classify_complaint(raw_text: str) -> dict:
     # 3. Sentiment Classification & Score
     sentiment = None
     sentiment_prob = None
-    if sentiment_model is not None:
+    if ir.sentiment_model is not None:
         try:
-            sentiment = str(sentiment_model.predict([raw_text])[0])
-            if hasattr(sentiment_model, "predict_proba"):
-                sentiment_prob = float(max(sentiment_model.predict_proba([raw_text])[0]))
+            sentiment = str(ir.sentiment_model.predict([raw_text])[0])
+            if hasattr(ir.sentiment_model, "predict_proba"):
+                sentiment_prob = float(max(ir.sentiment_model.predict_proba([raw_text])[0]))
                 confidence_val = int(sentiment_prob * 100)
             used_ml_sentiment = True
         except Exception:
             sentiment = None
 
     # Domain sentiment calibration: grievances reporting hazards, noise, pests, disputes or damage are Negative
-    inherent_negative = has_weapons or has_health_hazard or bool(re.search(r'\b(sira|raot|pundido|ingay|ribok|away|rambulan|utang|barado|nahaharangan|perwisyo|madulom|delikado|peligro)\b', text))
+    inherent_negative = has_weapons or has_health_hazard or (
+        bool(signals.get("has_fixture_infra")) and bool(signals.get("has_dark_hazard"))
+    ) or bool(re.search(
+        r'\b(sira|raot|pundido|ingay|ribok|away|rambulan|utang|barado|'
+        r'nahaharangan|perwisyo|madulom|delikado|peligro)\b',
+        text,
+    ))
     if inherent_negative and sentiment != "Negative":
         sentiment = "Negative"
         confidence_val = max(92, confidence_val)
@@ -620,14 +620,14 @@ def classify_complaint(raw_text: str) -> dict:
     # 4. Priority Triage - Composite Scoring (Manuscript Page 28-29)
     used_ml_priority = False
     priority = None
-    if priority_model is not None:
+    if ir.priority_model is not None:
         try:
-            priority = str(priority_model.predict([raw_text])[0])
+            priority = str(ir.priority_model.predict([raw_text])[0])
             used_ml_priority = True
         except Exception:
             priority = None
 
-    if has_weapons or bool(re.search(r'\b(sunog|apoy|live wire|saksak|baril|rambulan|inatake|emergency)\b', text)):
+    if has_weapons or bool(re.search(r'\b(sunog|apoy|live wire|saksak|baril|sundang|suntokan|suntukan|rambulan|inatake|emergency)\b', text)):
         priority = "Urgent"
     elif has_health_hazard or bool(re.search(r'\b(dengue|rabies|kagat ng aso|ospital|bangkay|gadan)\b', text)):
         priority = "Urgent" if any(w in text for w in ["outbreak", "ospital", "dami", "darakula", "dakol"]) else "High"
@@ -639,30 +639,23 @@ def classify_complaint(raw_text: str) -> dict:
         else:
             priority = "Low"
 
-    # 4b. Domain guardrail calibration (Bikol-Naga sanitation lexicon).
-    #     Deterministically corrects sector/sentiment/priority flips caused by
-    #     low-resource terms the trained models never encountered.
     calibration = calibrate_triage(raw_text, sector, sentiment, priority)
-    if calibration["sector"] != sector:
-        sector = calibration["sector"]
+    # Single 5-sector authority: Safety, Peace, Health, Infrastructure, Others/Admin.
+    sector = normalize_sector(calibration["sector"])
     if calibration["sentiment"] != sentiment:
         sentiment = calibration["sentiment"]
         if sentiment == "Negative":
             score = min(score, -0.80)
-            confidence_val = max(confidence_val, 93)
+            confidence_val = max(92, confidence_val)
+        elif sentiment == "Positive":
+            score = max(score, 0.40)
+        else:
+            score = 0.0
     if calibration["priority"] != priority:
         priority = calibration["priority"]
-    sector = normalize_sector(sector)
 
-    confidence = f"{confidence_val}%"
-    ml_components = []
-    if used_ml_sector:
-        ml_components.append("mBERT/XLM-R Sector")
-    if used_ml_priority:
-        ml_components.append("Priority")
-    if used_ml_sentiment:
-        ml_components.append("Sentiment")
-    model = f"Transformer ML ({'+'.join(ml_components)})" if ml_components else "Transformer Heuristic Baseline"
+    confidence = f"{max(1, min(99, confidence_val))}%"
+    model = ir.active_model_label(used_ml_sector, used_ml_priority, used_ml_sentiment)
 
     tags = [kw for kws in SECTOR_KEYWORDS.values() for kw in kws if kw in text][:3]
     if not tags:
@@ -671,7 +664,7 @@ def classify_complaint(raw_text: str) -> dict:
     # 5. RAG Action Plan Generation
     action_plan = None
     try:
-        action_plan = generate_action_plan(text, sector, priority)
+        action_plan = generate_action_plan(text, sector, priority, query_engine=query_engine)
         precedent = f"{action_plan['ordinance']} | Precedent: {action_plan['precedent']}"
     except Exception:
         precedent = PRECEDENT_MAP.get(sector, PRECEDENT_MAP["Others / General"])
@@ -687,6 +680,12 @@ def classify_complaint(raw_text: str) -> dict:
         "context": triplet_ctx
     }
 
+    votes = []
+    try:
+        votes = ir.raw_model_votes(raw_text)
+    except Exception:
+        votes = []
+
     return {
         "sector": sector,
         "sentiment": sentiment,
@@ -698,231 +697,292 @@ def classify_complaint(raw_text: str) -> dict:
         "tags": tags,
         "precedent": precedent,
         "action_plan": action_plan,
-        "triplet": triplet
+        "triplet": triplet,
+        "pii_engine": scrub.get("engine"),
+        "pii_entities": scrub.get("entities") or [],
+        "model_votes": votes,
     }
-
-
-def _has_any_word(text: str, words: list[str]) -> bool:
-    t = (text or "").lower()
-    for w in words:
-        if " " in w:
-            if w in t:
-                return True
-        elif re.search(r"\b" + re.escape(w) + r"\b", t):
-            return True
-    return False
-
-
-def generate_conversational_response(user_text: str, triage: dict) -> str:
-    """Resident-facing reply: sector first, then subtopic. Urgent BPAT only for Public Safety."""
-    sec = triage["sector"]
-    sent = triage["sentiment"]
-    prio = triage["priority"]
-    plan = triage.get("action_plan") or {}
-    ord_name = plan.get("ordinance", "Barangay Governance Protocol")
-    t_low = user_text.lower()
-
-    if sec == "Health & Sanitation":
-        if _has_any_word(t_low, ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "bangkay", "carcass", "dead"]):
-            body = (
-                "🏥 Public Health & Animal Sanitation: Your report regarding a dead animal "
-                "or rabies hazard has been recorded. The Barangay Sanitation Committee and "
-                f"City Veterinary Office will handle sanitary containment pursuant to {ord_name}."
-            )
-        elif _has_any_word(t_low, ["basura", "garbage", "uncollected", "kalat", "udo", "septic", "baho", "nangangamoy", "hayop", "orig", "baboy"]):
-            body = (
-                "🏥 Public Health & Sanitation: Your sanitation / waste / odor report has been "
-                "recorded and referred to the Barangay Sanitation Committee and Health Committee "
-                f"for inspection and abatement pursuant to {ord_name}."
-            )
-        elif _has_any_word(t_low, ["dengue", "lamok", "fogging", "misting"]):
-            body = (
-                "🏥 Dengue & Vector-Borne Disease Control: Your mosquito / dengue report has been "
-                "referred to Barangay Health Workers (BHW) for Aksyon 4S inspection and targeted "
-                f"misting pursuant to {ord_name}."
-            )
-        elif _has_any_word(t_low, ["gamot", "medicine", "bulong", "clinic", "health center", "health station"]):
-            body = (
-                "🏥 Barangay Health Station: Your report on health-center supplies or clinic services "
-                f"has been referred to BHW / City Health Office pursuant to {ord_name}."
-            )
-        else:
-            body = (
-                "🏥 Public Health & Sanitation: Your public health report has been recorded and "
-                f"referred to the Barangay Health Station and City Health Office pursuant to {ord_name}."
-            )
-        if prio == "Urgent":
-            return "🚨 This health report is tagged URGENT. " + body
-        return body
-
-    if sec == "Public Infrastructure":
-        if _has_any_word(t_low, ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "haligi", "kuryente", "madilim", "madilom"]):
-            body = (
-                "🚧 Public Infrastructure / Streetlight Restoration: Your report regarding unlit or "
-                "damaged streetlights has been endorsed to the Barangay Committee on Infrastructure "
-                f"and CASURECO II pursuant to {ord_name}."
-            )
-        elif _has_any_word(t_low, ["kanal", "estero", "barado", "drainage", "declog"]) and not _has_any_word(t_low, ["health committee"]):
-            body = (
-                "🚧 Drainage & Waste Management: Your report regarding blocked drainage has been "
-                f"scheduled with the Barangay Clean-up Crew and CENRO/SWMO pursuant to {ord_name}."
-            )
-        elif _has_any_word(t_low, ["tulay", "bridge", "lubak", "pothole", "kalsada", "tinampo", "dalan", "road"]):
-            body = (
-                "🚧 Public Infrastructure / Roads & Bridges: Your report regarding a damaged road, "
-                "pothole, or bridge has been endorsed to the City Engineering Office pursuant to "
-                f"{ord_name}."
-            )
-        else:
-            body = (
-                "🚧 Public Infrastructure: Your report has been endorsed to the Barangay Committee "
-                f"on Infrastructure for inspection pursuant to {ord_name}."
-            )
-        if prio == "Urgent":
-            return "🚨 This infrastructure hazard is tagged URGENT. " + body
-        return body
-
-    if sec == "Peace & Order":
-        if _has_any_word(t_low, ["videoke", "karaoke", "ingay", "ribok", "patugtog", "speaker"]):
-            return (
-                "⚖️ Peace & Order / Anti-Noise Enforcement: Your complaint regarding excessive "
-                "videoke or noise has been recorded. On-duty BPAT Tanod will enforce Naga City "
-                f"Quiet Hours (10:00 PM – 6:00 AM) pursuant to {ord_name}."
-            )
-        return (
-            "⚖️ Peace & Order / Lupon Tagapamayapa: Your dispute / patawag request has been "
-            "recorded in the Lupon Docket. KP Form No. 7 is prepared for conciliation pursuant "
-            f"to {ord_name}."
-        )
-
-    if sec == "Public Safety":
-        if prio == "Urgent":
-            return (
-                "🚨 Emergency Alert: Your report is tagged URGENT. On-duty Barangay Tanod and BPAT "
-                f"have been alerted for scene response within 15 minutes pursuant to {ord_name}."
-            )
-        return (
-            "🛡️ Public Safety: Your report has been recorded. BPAT and Tanod patrol will verify "
-            f"the scene pursuant to {ord_name}."
-        )
-
-    if sent == "Positive":
-        return (
-            "🙏 Civic Feedback: Thank you for your positive feedback. Barangay Triangulo remains "
-            "committed to prompt public service."
-        )
-    return (
-        f"📋 Administrative Services: Your inquiry has been recorded at the Barangay Secretary "
-        f"Front Desk pursuant to {ord_name}."
-    )
-
 
 TEXT_DARK = "#0F172A"
 TEXT_MUTED = "#64748B"
 
-def make_action_plan_ui(plan: dict | None, triplet: dict | None = None) -> ft.Control:
+def format_ragas_value(value) -> str:
+    """Show a stored RAGAS score, or Not evaluated when no real value exists."""
+    if value is None:
+        return "Not evaluated"
+    try:
+        return f"{float(value):.0%}"
+    except (TypeError, ValueError):
+        return "Not evaluated"
+
+
+def load_ragas_metrics(case_code: str | None = None, plan: dict | None = None) -> dict | None:
+    """Prefer rag_evaluations rows; fall back to scores attached to the action plan."""
+    metrics = None
+    if case_code:
+        try:
+            metrics = database.get_latest_rag_evaluation_for_case(case_code)
+        except Exception:
+            metrics = None
+
+    if not metrics and plan:
+        ragas_data = plan.get("ragas") or plan.get("ragas_metrics")
+        if isinstance(ragas_data, dict) and ragas_data:
+            metrics = {
+                "faithfulness": ragas_data.get("faithfulness"),
+                "answer_relevance": ragas_data.get("answer_relevance"),
+                "context_precision": ragas_data.get("context_precision"),
+                "evaluator_method": ragas_data.get("evaluator_method") or "RAGAS",
+                "evaluated_at": ragas_data.get("evaluated_at"),
+            }
+    return metrics
+
+
+def make_ragas_metrics_ui(metrics: dict | None) -> ft.Control:
+    """Render Faithfulness, Answer Relevance, and Context Precision from stored RAGAS evidence."""
+    def chip(label: str, value) -> ft.Control:
+        return ft.Container(
+            expand=True,
+            bgcolor="#F6F9FC",
+            border=ft.Border.all(1, "#D8E4EF"),
+            border_radius=6,
+            padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+            content=ft.Column([
+                ft.Text(label, size=ui(8.5), color=TEXT_MUTED),
+                ft.Text(format_ragas_value(value), size=ui(11), weight="bold", color="#1E40AF"),
+            ], spacing=1),
+        )
+
+    has_scores = bool(
+        metrics and any(
+            metrics.get(key) is not None
+            for key in ("faithfulness", "answer_relevance", "context_precision")
+        )
+    )
+    if has_scores:
+        method = metrics.get("evaluator_method") or "RAGAS"
+        evaluated_at = str(metrics.get("evaluated_at") or "").replace("T", " ")[:19]
+        caption = f"Stored {method} evaluation"
+        if evaluated_at:
+            caption += f" · {evaluated_at}"
+    else:
+        caption = "Not evaluated — no RAGAS row in rag_evaluations yet."
+
+    return ft.Container(
+        bgcolor="#EFF6FF",
+        border=ft.Border.all(1, "#BFDBFE"),
+        border_radius=7,
+        padding=8,
+        content=ft.Column([
+            ft.Text("Retrieval quality check", size=ui(10), weight="bold", color="#1D4ED8"),
+            ft.Text(caption, size=ui(8.5), color=TEXT_MUTED),
+            ft.Row([
+                chip("Faithfulness", metrics.get("faithfulness") if metrics else None),
+                chip("Answer Relevance", metrics.get("answer_relevance") if metrics else None),
+                chip("Context Precision", metrics.get("context_precision") if metrics else None),
+            ], spacing=6),
+        ], spacing=5),
+    )
+
+
+def make_model_votes_ui(votes: list | None) -> ft.Control:
+    """Show mBERT, XLM-RoBERTa, TF-IDF, and ensemble votes for one complaint."""
+    if not votes:
+        return ft.Container()
+    rows = []
+    for vote in votes:
+        name = vote.get("model_name") or vote.get("model") or "Model"
+        marker = " (live)" if vote.get("is_primary") else ""
+        conf = vote.get("sector_confidence", vote.get("sector_conf"))
+        conf_txt = ""
+        try:
+            if conf is not None and str(conf) != "":
+                conf_txt = f" · {float(conf) * 100:.0f}% sector"
+        except (TypeError, ValueError):
+            conf_txt = ""
+        rows.append(
+            ft.Text(
+                f"{name}{marker}: {vote.get('sector') or '—'} · {vote.get('sentiment') or '—'} · {vote.get('priority') or '—'}{conf_txt}",
+                size=ui(10.5),
+                color=TEXT_MUTED,
+            )
+        )
+    return ft.Column([
+        ft.Text("Model comparison", size=ui(10.5), weight="bold", color=TEXT_MUTED),
+        *rows,
+    ], spacing=2)
+
+
+def make_action_plan_ui(plan: dict | None, triplet: dict | None = None, case_code: str | None = None) -> ft.Control:
+    """Render the RAG action plan plus stored RAGAS scores for the linked case."""
     if not plan:
         return ft.Container()
+
     steps_controls = [
-        ft.Text(f"• {s}", size=10, color=TEXT_DARK)
-        for s in plan.get("steps", [])
+        ft.Text(f"• {step}", size=ui(10), color=TEXT_DARK)
+        for step in plan.get("steps", [])
     ]
 
     col_items = [
         ft.Row([
-            ft.Text("📋 RECOMMENDED BARANGAY ACTION PLAN (RAG)", size=10.5, weight="bold", color="#1D4ED8"),
-            ft.Container(
-                content=ft.Text("RAGAS Faithfulness: 93%", size=8.5, color="#1E40AF", weight="bold"),
-                bgcolor="#DBEAFE", padding=ft.Padding.symmetric(horizontal=6, vertical=2), border_radius=4
-            )
-        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-        ft.Text(f"Ordinance: {plan.get('ordinance', 'Barangay Ordinance')}", size=10.5, weight="bold", color=TEXT_DARK),
-        ft.Row([
-            ft.Container(content=ft.Text(f"🏢 {plan.get('department', 'Barangay Office')}", size=9.5, color=TEXT_DARK), bgcolor="#DBEAFE", padding=ft.Padding.symmetric(horizontal=6, vertical=2), border_radius=4),
-            ft.Container(content=ft.Text(f"⏱️ SLA: {plan.get('sla', '24-48 hours')}", size=9.5, color="#7C2D12", weight="bold"), bgcolor="#FFEDD5", padding=ft.Padding.symmetric(horizontal=6, vertical=2), border_radius=4),
-        ], spacing=6, wrap=True),
+            ico("policy", size=ui(15), color="#2F5DA8"),
+            ft.Text(
+                "Recommended Barangay Action",
+                size=ui(10.5),
+                weight="bold",
+                color="#22324A",
+            ),
+        ], spacing=6),
+        make_ragas_metrics_ui(load_ragas_metrics(case_code, plan)),
+        ft.Text(
+            f"Policy Reference: {plan.get('ordinance', 'Barangay Ordinance')}",
+            size=ui(10.5),
+            weight="bold",
+            color=TEXT_DARK,
+        ),
+        ft.Container(
+            bgcolor="#F6F9FC",
+            border=ft.Border.all(1, "#D8E4EF"),
+            border_radius=7,
+            padding=8,
+            content=ft.Column([
+                ft.Row([
+                    ft.Text("Assigned Office", size=ui(9), color=TEXT_MUTED),
+                    ft.Text(
+                        plan.get("department", "Barangay Office"),
+                        size=ui(9.5),
+                        weight="bold",
+                        color=TEXT_DARK,
+                        text_align=ft.TextAlign.RIGHT,
+                    ),
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ft.Row([
+                    ft.Text("Target Response", size=ui(9), color=TEXT_MUTED),
+                    ft.Text(
+                        plan.get("sla", "24-48 hours"),
+                        size=ui(9.5),
+                        weight="bold",
+                        color="#8A6426",
+                        text_align=ft.TextAlign.RIGHT,
+                    ),
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+            ], spacing=4),
+        ),
     ]
 
-    # Structured Triplet Display (Manuscript Page 25)
     if triplet:
         col_items.append(
             ft.Container(
-                content=ft.Row([
-                    ft.Text("🔍 Structured Triplet:", size=9.5, weight="bold", color="#1E3A8A"),
-                    ft.Text(f"({triplet.get('sentiment')}, {triplet.get('sector')}, {triplet.get('context')})", size=9.5, color="#1D4ED8", italic=True),
-                ], spacing=4, wrap=True),
-                bgcolor="#E0E7FF", padding=ft.Padding.symmetric(horizontal=6, vertical=3), border_radius=4
+                bgcolor="#F7FAFD",
+                border=ft.Border.all(1, "#E1E8F0"),
+                border_radius=6,
+                padding=6,
+                content=ft.Text(
+                    f"Classification: {triplet.get('sentiment')} · {triplet.get('sector')} · {triplet.get('context')}",
+                    size=ui(9),
+                    color=TEXT_MUTED,
+                ),
             )
         )
 
     col_items.extend([
-        ft.Divider(color="#BFDBFE", height=6),
-        ft.Text("Step-by-Step Officer Action Protocol:", size=10, weight="bold", color=TEXT_DARK),
+        ft.Divider(color="#E1E8F0", height=ui(8)),
+        ft.Text("Recommended next steps", size=ui(10), weight="bold", color=TEXT_DARK),
         *steps_controls,
-        ft.Text(f"Precedent: {plan.get('precedent', 'General Protocol')}", size=9.5, color=TEXT_MUTED, italic=True),
+        ft.Text(
+            f"Precedent: {plan.get('precedent', 'General Protocol')}",
+            size=ui(9.5),
+            color=TEXT_MUTED,
+            italic=True,
+        ),
     ])
 
-    # If KP Form 7 was generated
     if plan.get("kp_form_7"):
         kp = plan["kp_form_7"]
-        kp_box = ft.Container(
-            bgcolor="#EEF2FF",
-            border=ft.Border.all(1, "#818CF8"),
-            border_radius=6,
-            padding=8,
-            margin=ft.Margin.only(top=4),
-            content=ft.Column([
-                ft.Row([
-                    ft.Text("⚖️ KATARUNGANG PAMBARANGAY CONCILIATION (KP FORM NO. 7)", size=10, weight="bold", color="#3730A3"),
-                    ft.Container(content=ft.Text("RA 7160 Sec. 410", size=8.5, color="#FFFFFF"), bgcolor="#4F46E5", padding=ft.Padding.symmetric(horizontal=5, vertical=1), border_radius=3)
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Text(f"Cause of Action: {kp.get('cause_title', '')}", size=9.5, weight="bold", color="#1E1B4B"),
-                ft.Text(f"Complainant: {kp.get('complainant')}  |  Respondent: {kp.get('respondent')}", size=9, color="#4338CA"),
-                ft.Text(f"Relief Sought: {kp.get('relief', '')}", size=9, color="#312E81", italic=True),
-                ft.Text(f"📅 Summons Timeline: {kp.get('notice_timeline', '3-5 days')}", size=8.5, color="#4B5563")
-            ], spacing=2)
+        col_items.append(
+            ft.Container(
+                bgcolor="#F8FAFD",
+                border=ft.Border.all(1, "#CBD8E6"),
+                border_radius=7,
+                padding=9,
+                content=ft.Column([
+                    ft.Row([
+                        ft.Text(
+                            "Katarungang Pambarangay — KP Form No. 7",
+                            size=ui(10),
+                            weight="bold",
+                            color="#334E73",
+                        ),
+                        ft.Text("RA 7160 Sec. 410", size=ui(8.5), color=TEXT_MUTED),
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    ft.Text(
+                        f"Cause of Action: {kp.get('cause_title', '')}",
+                        size=ui(9.5),
+                        weight="bold",
+                        color=TEXT_DARK,
+                    ),
+                    ft.Text(
+                        f"Complainant: {kp.get('complainant')}  |  Respondent: {kp.get('respondent')}",
+                        size=ui(9),
+                        color=TEXT_MUTED,
+                    ),
+                    ft.Text(
+                        f"Relief Sought: {kp.get('relief', '')}",
+                        size=ui(9),
+                        color=TEXT_MUTED,
+                        italic=True,
+                    ),
+                    ft.Text(
+                        f"Summons Timeline: {kp.get('notice_timeline', '3-5 days')}",
+                        size=ui(8.5),
+                        color=TEXT_MUTED,
+                    ),
+                ], spacing=3),
+            )
         )
-        col_items.append(kp_box)
 
     return ft.Container(
-        bgcolor="#EFF6FF",
-        border=ft.Border.all(1, "#93C5FD"),
+        bgcolor="#FFFFFF",
+        border=ft.Border.all(1, "#D8E4EF"),
         border_radius=8,
         padding=10,
         margin=ft.Margin.only(top=4, bottom=4),
-        content=ft.Column(col_items, spacing=3)
+        content=ft.Column(col_items, spacing=5),
     )
+
 
 def insert_complaint(
     raw_text: str,
     submitted_by: str = "Resident User",
-    classification: dict | None = None
-) -> str:
+    classification: dict | None = None,
+    resident_user_id: int | None = None,
+) -> tuple[str, str]:
+    """Store one complaint atomically and return (case_code, tracking_pin)."""
     if classification is None:
         classification = classify_complaint(raw_text)
-
-    return database.create_complaint(
+    tracking_pin = database.generate_tracking_pin()
+    case_code = database.create_complaint(
         raw_text,
         classification,
         submitted_by=submitted_by,
+        resident_token=database.hash_tracking_pin(tracking_pin),
+        resident_user_id=resident_user_id,
         source="Resident_Portal",
         is_demo=False,
     )
+    return case_code, tracking_pin
 
 def fetch_all_complaints():
-    return database.list_complaints()
+    """Return only real resident submissions for the production dashboard."""
+    return database.list_complaints(include_demo=False)
 
 def update_complaint_status(
     case_id,
     new_status,
-    reviewed_by=None,
-    notes=""
+    reviewed_by="Barangay Officer",
+    notes="",
 ):
-    # Use provided reviewer or default to system
-    if reviewed_by is None:
-        reviewed_by = 'System'
-
-    database.update_case_status(
+    return database.update_case_status(
         case_id,
         new_status,
         reviewed_by=reviewed_by,
@@ -930,36 +990,39 @@ def update_complaint_status(
     )
 
 def compute_kpis():
+    """Production KPI summary based only on real, non-demo submissions."""
     conn = get_db()
-    total = conn.execute("SELECT COUNT(*) FROM complaints").fetchone()[0] or 0
+    real_filter = "COALESCE(is_demo, 0)=0"
+    total = conn.execute(
+        f"SELECT COUNT(*) FROM complaints WHERE {real_filter}"
+    ).fetchone()[0] or 0
     urgent_high = conn.execute(
-        "SELECT COUNT(*) FROM complaints WHERE priority IN ('Urgent','High')"
+        f"SELECT COUNT(*) FROM complaints WHERE {real_filter} AND priority IN ('Urgent','High')"
     ).fetchone()[0] or 0
     pending = conn.execute(
-        "SELECT COUNT(*) FROM complaints WHERE status = 'Pending'"
+        f"SELECT COUNT(*) FROM complaints WHERE {real_filter} AND status = 'Pending'"
     ).fetchone()[0] or 0
-    avg_score_row = conn.execute("SELECT AVG(score) FROM complaints").fetchone()[0]
-    
-    # Compute dynamic average model confidence from database
-    conf_rows = conn.execute("SELECT confidence FROM complaints WHERE confidence IS NOT NULL AND confidence != ''").fetchall()
-    if conf_rows:
-        conf_vals = []
-        for r in conf_rows:
-            try:
-                val = float(str(r[0]).replace("%", "").strip())
-                conf_vals.append(val)
-            except (ValueError, TypeError):
-                pass
-        avg_conf = f"{sum(conf_vals)/len(conf_vals):.1f}%" if conf_vals else "90.6%"
-    else:
-        avg_conf = "90.6%"
+    avg_score_row = conn.execute(
+        f"SELECT AVG(score) FROM complaints WHERE {real_filter}"
+    ).fetchone()[0]
+
+    conf_rows = conn.execute(
+        f"SELECT confidence FROM complaints WHERE {real_filter} AND confidence IS NOT NULL AND confidence != ''"
+    ).fetchall()
+    conf_vals = []
+    for r in conf_rows:
+        try:
+            conf_vals.append(float(str(r[0]).replace("%", "").strip()))
+        except (ValueError, TypeError):
+            pass
+    avg_conf = f"{sum(conf_vals)/len(conf_vals):.1f}%" if conf_vals else "0.0%"
 
     conn.close()
     return {
         "total": total,
         "urgent_high": urgent_high,
         "pending": pending,
-        "avg_score": round(avg_score_row, 2) if avg_score_row is not None else -0.62,
+        "avg_score": round(avg_score_row, 2) if avg_score_row is not None else 0.0,
         "avg_conf": avg_conf,
     }
 
@@ -973,7 +1036,8 @@ def compute_sentiment_trends():
             SUM(CASE WHEN sentiment = 'Negative' THEN 1 ELSE 0 END) as neg_cnt,
             AVG(score) as avg_sc
         FROM complaints 
-        WHERE submitted_at IS NOT NULL AND LENGTH(submitted_at) >= 10
+        WHERE COALESCE(is_demo, 0)=0
+          AND submitted_at IS NOT NULL AND LENGTH(submitted_at) >= 10
         GROUP BY dt 
         ORDER BY dt DESC 
         LIMIT 7
@@ -982,14 +1046,9 @@ def compute_sentiment_trends():
     if not rows:
         conn.close()
         return [
-            {"day": "Mon", "neg_h": 45, "score": "-0.45", "spike": False},
-            {"day": "Tue", "neg_h": 52, "score": "-0.52", "spike": False},
-            {"day": "Wed", "neg_h": 48, "score": "-0.48", "spike": False},
-            {"day": "Thu", "neg_h": 85, "score": "-0.85", "spike": True},
-            {"day": "Fri", "neg_h": 60, "score": "-0.60", "spike": False},
-            {"day": "Sat", "neg_h": 50, "score": "-0.50", "spike": False},
-            {"day": "Sun", "neg_h": 40, "score": "-0.40", "spike": False},
-        ], "⚠️ Spike: High Volume of Infrastructure & Road Drainage Complaints"
+            {"day": "—", "neg_h": 0, "score": "0.00", "spike": False}
+            for _ in range(7)
+        ], "No sentiment data has been recorded yet."
 
     # Reverse chronologically (oldest to newest)
     rows = list(reversed(rows))
@@ -1025,7 +1084,8 @@ def compute_sentiment_trends():
         top_sec_row = conn.execute("""
             SELECT sector, COUNT(*) as cnt 
             FROM complaints 
-            WHERE SUBSTR(submitted_at, 1, 10) = ? 
+            WHERE COALESCE(is_demo, 0)=0
+              AND SUBSTR(submitted_at, 1, 10) = ? 
             GROUP BY sector 
             ORDER BY cnt DESC 
             LIMIT 1
@@ -1046,6 +1106,7 @@ def export_complaints_to_csv():
         rows = conn.execute("""
             SELECT case_code, submitted_at, sector, sentiment, score, priority, confidence, status, raw_text, precedent 
             FROM complaints 
+            WHERE COALESCE(is_demo, 0)=0
             ORDER BY id DESC
         """).fetchall()
         conn.close()
@@ -1066,30 +1127,64 @@ def export_complaints_to_csv():
 
 
 def compute_sector_breakdown():
+    """Sector totals for real submissions only; empty production DB renders zeros."""
     conn = get_db()
-    total = conn.execute("SELECT COUNT(*) FROM complaints").fetchone()[0] or 0
+    total = conn.execute(
+        "SELECT COUNT(*) FROM complaints WHERE COALESCE(is_demo, 0)=0"
+    ).fetchone()[0] or 0
     if total == 0:
         conn.close()
         return [
-            {"sector": "Health & Sanitation", "count": 100, "pct": 20},
-            {"sector": "Public Safety", "count": 100, "pct": 20},
-            {"sector": "Public Infrastructure", "count": 100, "pct": 20},
-            {"sector": "Peace & Order", "count": 100, "pct": 20},
-            {"sector": "Others / General", "count": 100, "pct": 20},
+            {"sector": "Health & Sanitation", "count": 0, "pct": 0},
+            {"sector": "Public Safety", "count": 0, "pct": 0},
+            {"sector": "Public Infrastructure", "count": 0, "pct": 0},
+            {"sector": "Peace & Order", "count": 0, "pct": 0},
+            {"sector": "Others / General", "count": 0, "pct": 0},
         ]
     rows = conn.execute(
-        "SELECT sector, COUNT(*) as cnt FROM complaints GROUP BY sector ORDER BY cnt DESC"
+        """SELECT sector, COUNT(*) as cnt
+           FROM complaints
+           WHERE COALESCE(is_demo, 0)=0
+           GROUP BY sector
+           ORDER BY cnt DESC"""
     ).fetchall()
     conn.close()
-    res = []
-    for r in rows:
-        pct = round((r["cnt"] / total) * 100) if total > 0 else 0
-        s_name = normalize_sector(r["sector"])
-        res.append({"sector": s_name, "count": r["cnt"], "pct": pct})
-    return res
+    counts = {normalize_sector(r["sector"]): int(r["cnt"] or 0) for r in rows}
+    sectors = [
+        "Health & Sanitation",
+        "Public Safety",
+        "Public Infrastructure",
+        "Peace & Order",
+        "Others / General",
+    ]
+    return [
+        {"sector": sector, "count": counts.get(sector, 0),
+         "pct": round((counts.get(sector, 0) / total) * 100) if total else 0}
+        for sector in sectors
+    ]
 
 def fetch_accuracy_ratings_stats():
     return database.get_evaluation_stats()
+
+
+def _kappa_lines(eval_stats) -> list[str]:
+    kappa = eval_stats.get("kappa") or {}
+    rubric = kappa.get("rubric") or {}
+    rubric_k = rubric.get("cohen_kappa")
+    n_cases = rubric.get("n_paired_cases") or 0
+    if rubric_k is not None:
+        flag = "meets κ ≥ 0.70" if rubric.get("meets_threshold") else "below κ ≥ 0.70"
+        rubric_line = f"Cohen's κ (intervenor rubric): {rubric_k:.2f} from {n_cases} paired cases · {flag}"
+    else:
+        rubric_line = "Cohen's κ (intervenor rubric): Not evaluated (Administrator + Domain Expert must rate the same cases)"
+    ann_k = kappa.get("annotation_kappa")
+    if ann_k is not None:
+        ann = kappa.get("annotation") or {}
+        flag = "meets κ ≥ 0.70" if ann.get("meets_threshold") else "below κ ≥ 0.70"
+        annotation_line = f"Cohen's κ (dataset annotators): {ann_k:.2f} · {flag}"
+    else:
+        annotation_line = "Cohen's κ (dataset annotators): Not evaluated (need 3 independent annotator labels)"
+    return [rubric_line, annotation_line]
 
 def record_accuracy_rating(
     case_code,
@@ -1098,7 +1193,7 @@ def record_accuracy_rating(
     sec_corr,
     rec_rel,
     sys_usa,
-    notes
+    notes,
 ):
     return database.record_human_evaluation(
         case_code=case_code,
@@ -1110,12 +1205,10 @@ def record_accuracy_rating(
         feedback_notes=notes,
     )
 
-init_db()
-
 # ==========================================
 # 4. MAIN FLET APPLICATION (FIGURE 1 & 2)
 # ==========================================
-def ico(name, size=16, color=None):
+def ico(name, size=ui(16), color=None):
     if isinstance(name, str):
         enum_name = name.upper().replace(" ", "_").replace("-", "_")
         icon_data = getattr(ft.Icons, enum_name, ft.Icons.CIRCLE)
@@ -1123,62 +1216,9 @@ def ico(name, size=16, color=None):
         icon_data = name
     return ft.Icon(icon_data, size=size, color=color)
 
-
-LOGIN_NAVY = "#1E3A5F"
-LOGIN_PRIMARY = "#1E3A5F"
-LOGIN_TEXT_DARK = "#0F172A"
-LOGIN_TEXT_MUTED = "#94A3B8"
-LOGIN_TEXT_BODY = "#64748B"
-LOGIN_CARD_BORDER = "#E2E8F0"
-LOGIN_INPUT_BG = "#F8FAFC"
-LOGIN_INPUT_BORDER = "#CBD5E1"
-LOGIN_INPUT_FOCUS = "#2563EB"
-LOGIN_ERROR = "#DC2626"
-LOGIN_SUCCESS = "#059669"
-
-
-def user_initials(full_name: str = "", username: str = "") -> str:
-    parts = [p for p in re.split(r"\s+", (full_name or "").strip()) if p]
-    if len(parts) >= 2:
-        return (parts[0][0] + parts[1][0]).upper()
-    if parts:
-        return parts[0][:2].upper()
-    handle = (username or "U").strip()
-    return handle[:2].upper() or "U"
-
-
-def is_displayable_photo(value) -> bool:
-    if not value:
-        return False
-    src = str(value).strip()
-    if src.startswith("data:image") or src.startswith("http://") or src.startswith("https://"):
-        return True
-    return Path(src).is_file()
-
-
-def make_user_avatar(user: dict | None, *, radius: int = 16, bgcolor: str = LOGIN_NAVY):
-    user = user or {}
-    photo = user.get("profile_picture")
-    size = radius * 2
-    if is_displayable_photo(photo):
-        return ft.CircleAvatar(
-            radius=radius,
-            bgcolor=bgcolor,
-            content=ft.Image(src=str(photo), width=size, height=size, fit=ft.BoxFit.COVER),
-        )
-    return ft.CircleAvatar(
-        radius=radius,
-        bgcolor=bgcolor,
-        content=ft.Text(
-            user_initials(user.get("full_name") or "", user.get("username") or ""),
-            size=max(10, int(radius * 0.7)),
-            weight="bold",
-            color="white",
-        ),
-    )
-
 def main(page: ft.Page):
-    page.title = "BRGYSentiSense - Barangay Decision Support System"
+    page.title = "Barangay Decision Support System"
+    print("[BUILD] Barangay DSS production-clean guest/account v1", flush=True)
     page.padding = 0
     page.spacing = 0
     try:
@@ -1189,126 +1229,571 @@ def main(page: ft.Page):
     except Exception:
         pass
 
-    # Global variable to store the currently logged-in user
-    current_user = None
-
-    # FilePicker is a Flet 1.x *service* — putting it in page.overlay paints the
-    # red "Unknown control: Filepicker" banner. Register it once on the page.
-    profile_picker_cb = {"fn": None}
-
-    def _on_profile_file_picked(e: ft.FilePickerResultEvent):
-        handler = profile_picker_cb.get("fn")
-        if handler:
-            handler(e)
-
-    profile_file_picker = ft.FilePicker(on_result=_on_profile_file_picked)
-    try:
-        if profile_file_picker not in list(page.services):
-            page.services.append(profile_file_picker)
-    except Exception:
-        pass
-
-    def make_border(color_hex, width=1):
+    def make_border(color_hex, width=ui(1)):
         return ft.Border.all(width, color_hex)
 
     content_area = ft.Container(expand=True)
+    session_user = {"user": None}  # Admin/officer session
+    resident_user = {"user": None}  # Registered resident account session
+    resident_access = {"mode": None}  # None | "guest" | "account"
+    gateway_mode = {"value": "resident"}  # resident | official | register
+    resident_session_credentials = {}  # guest/legacy cases linked by Case ID + PIN during this runtime
+    current_view = {"name": "gateway"}
+    admin_refresh_generation = {"value": 0}
+
+    # Tracks new resident complaints for in-app Admin popup notifications.
+    # Existing complaints are used only as the baseline, so the Admin is not
+    # flooded with old notifications when first opening the dashboard.
+    admin_notification_state = {
+        "initialized": False,
+        "last_seen_id": 0,
+        "popup_open": False,
+        "unread": 0,
+    }
+
+    # Admin workspace state. Rebuilding the Flet page keeps the selected tab
+    # and queue filters instead of returning to the Dashboard every time.
+    admin_tab_state = {
+        "value": "dashboard",          # dashboard | case_queue | case_review | sentiment | feedback_logs
+        "selected_case_code": None,
+    }
+    admin_queue_state = {
+        "search": "",
+        "sector": "All Sectors",
+        "sort": "Sector (A-Z)",
+    }
+
+    # Local UI preferences. Profile photos are stored as base64 on this device only.
+    UI_PREFS_PATH = Path(__file__).with_name("ui_preferences.json")
+    ui_preferences = {
+        "admin_dark": False,
+        "resident_dark": False,
+        "admin_photo": "",
+        "resident_photo": "",
+        "resident_name": "Resident User",
+    }
+    try:
+        if UI_PREFS_PATH.exists():
+            saved_prefs = json.loads(UI_PREFS_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved_prefs, dict):
+                ui_preferences.update(saved_prefs)
+    except Exception as exc:
+        print(f"[UI PREFS WARNING] {exc}", flush=True)
+
+    def save_ui_preferences():
+        try:
+            UI_PREFS_PATH.write_text(
+                json.dumps(ui_preferences, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            print(f"[UI PREFS SAVE WARNING] {exc}", flush=True)
+
+    def resident_display_name():
+        user = resident_user.get("user") or {}
+        if user:
+            return (user.get("display_name") or user.get("email") or "Resident").strip()
+        if resident_access.get("mode") == "guest":
+            return "Guest Resident"
+        return (ui_preferences.get("resident_name") or "Resident User").strip() or "Resident User"
+
+    def resident_email():
+        user = resident_user.get("user") or {}
+        if user:
+            return (user.get("email") or "").strip()
+        return "Guest access" if resident_access.get("mode") == "guest" else ""
+
+    def resident_is_guest():
+        return resident_access.get("mode") == "guest" and not resident_user.get("user")
+
+    def resident_is_registered():
+        return bool(resident_user.get("user"))
+
+    def current_admin_name():
+        user = session_user.get("user") or {}
+        return user.get("display_name") or user.get("username") or "Barangay Officer"
+
+    def is_current_super_admin():
+        user = session_user.get("user") or {}
+        role = str(user.get("role") or "").strip().lower().replace(" ", "").replace("-", "_")
+        return bool(user.get("is_super_admin") or role in ("superadmin", "super_admin"))
+
+    def current_admin_role_label():
+        user = session_user.get("user") or {}
+        if user.get("is_super_admin"):
+            return "Super Admin"
+        return str(user.get("role") or "admin").replace("_", " ").title()
 
     def show_toast(msg):
-        sb = ft.SnackBar(content=ft.Text(msg), duration=2500)
-        if hasattr(page, "show_dialog"):
-            page.show_dialog(sb)
-        elif hasattr(page, "open"):
-            page.open(sb)
-        elif hasattr(page, "snack_bar"):
-            page.snack_bar = sb
-            sb.open = True
-            page.update()
+        sb = ft.SnackBar(content=ft.Text(str(msg)), duration=2500)
+        try:
+            # Older Flet versions expose snack_bar; newer versions may expose open().
+            if hasattr(page, "snack_bar"):
+                page.snack_bar = sb
+                sb.open = True
+                page.update()
+                return
+            opener = getattr(page, "open", None)
+            if callable(opener):
+                opener(sb)
+                return
+            if hasattr(page, "overlay"):
+                page.overlay.append(sb)
+                sb.open = True
+                page.update()
+        except Exception as exc:
+            print(f"[SNACKBAR ERROR] {type(exc).__name__}: {exc}", flush=True)
 
     def open_dialog(dlg):
-        if hasattr(page, "show_dialog"):
-            page.show_dialog(dlg)
-        elif hasattr(page, "open"):
-            page.open(dlg)
-        elif hasattr(page, "dialog"):
-            page.dialog = dlg
-            dlg.open = True
-            page.update()
+        """Open a dialog across old and new Flet Page APIs."""
+        try:
+            show_dialog = getattr(page, "show_dialog", None)
+            if callable(show_dialog):
+                show_dialog(dlg)
+                return
+            opener = getattr(page, "open", None)
+            if callable(opener):
+                opener(dlg)
+                return
+            if hasattr(page, "dialog"):
+                page.dialog = dlg
+                dlg.open = True
+                page.update()
+                return
+            if hasattr(page, "overlay"):
+                if dlg not in page.overlay:
+                    page.overlay.append(dlg)
+                dlg.open = True
+                page.update()
+                return
+            raise RuntimeError("No supported dialog API is available in this Flet version")
+        except Exception as exc:
+            print(f"[DIALOG ERROR] {type(exc).__name__}: {exc}", flush=True)
 
     def close_dialog(dlg=None):
-        if hasattr(page, "pop_dialog"):
-            page.pop_dialog()
-        elif hasattr(page, "close"):
-            page.close(dlg)
-        elif dlg and hasattr(dlg, "open"):
-            dlg.open = False
+        if dlg is None:
+            return
+        try:
+            closer = getattr(page, "close", None)
+            if callable(closer):
+                closer(dlg)
+                return
+            pop_dialog = getattr(page, "pop_dialog", None)
+            if callable(pop_dialog):
+                pop_dialog()
+                return
+            if hasattr(dlg, "open"):
+                dlg.open = False
+            if hasattr(page, "overlay") and dlg in page.overlay:
+                page.overlay.remove(dlg)
             page.update()
+        except Exception as exc:
+            print(f"[DIALOG CLOSE ERROR] {type(exc).__name__}: {exc}", flush=True)
 
-    def request_admin_access(target_view="admin"):
-        # Login form for admin access
-        username_field = ft.TextField(label="Username", width=300)
-        password_field = ft.TextField(label="Password", password=True, can_reveal_password=True, width=300)
-        login_message = ft.Text("", color="#EF4444", size=12)
+    def _profile_avatar(role: str, radius=ui(18), accent="#2F5DA8", bg="#EEF4FA"):
+        photo_b64 = ui_preferences.get(f"{role}_photo") or ""
+        photo_url = ""
+        if role == "resident" and resident_user.get("user"):
+            stored = resident_user["user"].get("profile_image") or ""
+            if str(stored).startswith(("http://", "https://")):
+                photo_url = str(stored)
+            elif stored:
+                photo_b64 = str(stored)
+        diameter = radius * 2
+        if photo_url:
+            return ft.Container(
+                width=diameter, height=diameter, border_radius=radius,
+                clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                content=ft.Image(
+                    src=photo_url,
+                    width=diameter,
+                    height=diameter,
+                    fit=ft.BoxFit.COVER,
+                    gapless_playback=True,
+                ),
+            )
+        if photo_b64:
+            try:
+                return ft.Container(
+                    width=diameter, height=diameter, border_radius=radius,
+                    clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+                    content=ft.Image(
+                        src=photo_b64,
+                        width=diameter,
+                        height=diameter,
+                        fit=ft.BoxFit.COVER,
+                        gapless_playback=True,
+                    ),
+                )
+            except Exception:
+                pass
+        return ft.CircleAvatar(
+            content=ico("person_outline", size=max(16, radius), color=accent),
+            bgcolor=bg, radius=radius,
+        )
 
-        def attempt_login(_e):
-            username = username_field.value.strip()
-            password = password_field.value.strip()
+    def open_profile_dialog(role: str):
+        """Open the admin/resident profile editor.
 
-            if not username or not password:
-                login_message.value = "Please enter both username and password"
-                login_message.color = "#EF4444"
+        Flet 1.0+ browser mode does not expose a local filesystem path for a
+        picked file, so the picker requests the image bytes directly with
+        ``with_data=True``. A manual path is still accepted when the app is
+        running natively on a machine where that path is available.
+        """
+        is_admin = role == "admin"
+        display_name = current_admin_name() if is_admin else resident_display_name()
+
+        path_field = ft.TextField(
+            label="Selected image / local path",
+            hint_text=r"Choose Browse, or paste C:\Users\...\Pictures\photo.jpg",
+            width=430,
+            text_size=ui(11),
+        )
+        name_field = ft.TextField(
+            label="Display name",
+            value=display_name,
+            width=430,
+            text_size=ui(11),
+            read_only=is_admin,
+        )
+        error_text = ft.Text("", size=ui(10), color="#B45353")
+        selected_text = ft.Text("No new image selected.", size=ui(9.5), color="#6B7A90")
+
+        # Flet 1.0+ FilePicker state. In WEB_BROWSER mode FilePickerFile.path is
+        # normally None, so keep the selected bytes and file name here.
+        picker_holder = {
+            "picker": None,
+            "photo_bytes": None,
+            "photo_name": None,
+            "photo_path": None,
+        }
+
+        def on_pick_result(e):
+            files = getattr(e, "files", None) or []
+            if not files:
+                selected_text.value = "No image selected."
                 page.update()
                 return
 
-            user = authenticate_user(username, password)
-            if user and user.get("role") in ("admin", "super_admin", "superadmin"):
-                login_message.value = f"Welcome, {user['full_name'] or user['username']}!"
-                login_message.color = "#10B981"
-                page.update()
-                close_dialog(admin_login_dialog)
-                set_active_view(target_view)
-                show_toast(f"✓ Authenticated: Welcome, {user['role'].title()}.")
-            else:
-                login_message.value = "Invalid credentials or insufficient permissions"
-                login_message.color = "#EF4444"
-                page.update()
+            selected = files[0]
+            picked_bytes = getattr(selected, "bytes", None)
+            picked_name = getattr(selected, "name", None) or "Selected image"
+            picked_path = getattr(selected, "path", None)
+            picked_size = getattr(selected, "size", None)
 
-        admin_login_dialog = ft.AlertDialog(
-            title=ft.Row([
-                ico("login", size=22, color="#2563EB"),
-                ft.Text("Admin Authentication", size=15, weight="bold")
-            ], spacing=8),
+            picker_holder["photo_bytes"] = picked_bytes
+            picker_holder["photo_name"] = picked_name
+            picker_holder["photo_path"] = picked_path
+
+            path_field.value = picked_path or picked_name
+            if picked_size is not None:
+                selected_text.value = f"Selected: {picked_name} ({picked_size / 1024:.1f} KB)"
+            else:
+                selected_text.value = f"Selected: {picked_name}"
+            error_text.value = ""
+            page.update()
+
+        try:
+            picker = ft.FilePicker(on_result=on_pick_result)
+            picker_holder["picker"] = picker
+            if hasattr(page, "services"):
+                try:
+                    if picker not in page.services:
+                        page.services.append(picker)
+                except Exception:
+                    pass
+        except Exception as exc:
+            print(f"[FILE PICKER ERROR] {type(exc).__name__}: {exc}", flush=True)
+            picker_holder["picker"] = None
+
+        def save_profile(e):
+            # This entire block intentionally lives INSIDE save_profile(), so
+            # picked_bytes is always defined before it is checked.
+            path_text = (path_field.value or "").strip().strip('"')
+            picked_bytes = picker_holder.get("photo_bytes")
+            picked_name = picker_holder.get("photo_name") or ""
+            resident_photo_b64 = None
+
+            if picked_bytes:
+                if len(picked_bytes) > 5 * 1024 * 1024:
+                    error_text.value = "Please use an image smaller than 5 MB."
+                    page.update()
+                    return
+
+                suffix = Path(picked_name).suffix.lower()
+                if suffix and suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
+                    error_text.value = "Use a PNG, JPG, JPEG, or WEBP image."
+                    page.update()
+                    return
+
+                encoded_photo = base64.b64encode(picked_bytes).decode("ascii")
+                ui_preferences[f"{role}_photo"] = encoded_photo
+                if not is_admin:
+                    resident_photo_b64 = encoded_photo
+
+            elif path_text:
+                p = Path(path_text)
+                if not p.is_file():
+                    error_text.value = (
+                        "Image file was not found. Use Browse in browser mode "
+                        "instead of typing a file name."
+                    )
+                    page.update()
+                    return
+
+                if p.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+                    error_text.value = "Use a PNG, JPG, JPEG, or WEBP image."
+                    page.update()
+                    return
+
+                try:
+                    data = p.read_bytes()
+                    if len(data) > 5 * 1024 * 1024:
+                        error_text.value = "Please use an image smaller than 5 MB."
+                        page.update()
+                        return
+
+                    encoded_photo = base64.b64encode(data).decode("ascii")
+                    ui_preferences[f"{role}_photo"] = encoded_photo
+                    if not is_admin:
+                        resident_photo_b64 = encoded_photo
+                except Exception as exc:
+                    error_text.value = f"Could not read image: {exc}"
+                    page.update()
+                    return
+
+            if not is_admin:
+                new_name = (name_field.value or "Resident User").strip() or "Resident User"
+                ui_preferences["resident_name"] = new_name
+
+                if resident_user.get("user"):
+                    try:
+                        resident_user["user"] = database.update_resident_profile(
+                            resident_user["user"]["id"],
+                            display_name=new_name,
+                            profile_image=resident_photo_b64,
+                        )
+                    except Exception as exc:
+                        error_text.value = f"Could not save resident profile: {exc}"
+                        page.update()
+                        return
+
+            save_ui_preferences()
+            close_dialog(profile_dlg)
+            show_toast("Profile updated.")
+            set_active_view("admin" if is_admin else "resident")
+
+        def remove_photo(e):
+            ui_preferences[f"{role}_photo"] = ""
+
+            if not is_admin and resident_user.get("user"):
+                try:
+                    resident_user["user"] = database.update_resident_profile(
+                        resident_user["user"]["id"],
+                        display_name=(name_field.value or resident_display_name()).strip(),
+                        profile_image="",
+                    )
+                except Exception as exc:
+                    error_text.value = f"Could not remove resident photo: {exc}"
+                    page.update()
+                    return
+
+            save_ui_preferences()
+            close_dialog(profile_dlg)
+            show_toast("Profile photo removed.")
+            set_active_view("admin" if is_admin else "resident")
+
+        picker = picker_holder.get("picker")
+        if picker is not None:
+            browse_button = ft.Button(
+                content="Browse",
+                icon=ft.Icons.FOLDER_OPEN,
+                action=ft.PickFiles(
+                    picker,
+                    allow_multiple=False,
+                    with_data=True,
+                    file_type=ft.FilePickerFileType.CUSTOM,
+                    allowed_extensions=["png", "jpg", "jpeg", "webp"],
+                ),
+            )
+        else:
+            browse_button = ft.Button(
+                content="Browse unavailable",
+                disabled=True,
+            )
+
+        profile_dlg = ft.AlertDialog(
+            title=ft.Text("Admin Profile" if is_admin else "Resident Profile", weight="bold"),
             content=ft.Container(
-                width=340,
+                width=500,
                 content=ft.Column([
-                    ft.Text(
-                        "The Admin Decision Support System is restricted to authorized Barangay Officials.",
-                        size=11, color="#64748B"
-                    ),
-                    ft.Container(height=4),
-                    username_field,
-                    password_field,
-                    login_message,
-                    ft.Text("Demo Admin Credentials: username='admin', password='admin123'", size=10, color="#64748B", italic=True)
-                ], spacing=6, tight=True)
+                    ft.Row([
+                        _profile_avatar(role, radius=ui(28)),
+                        ft.Column([
+                            ft.Text(display_name, size=ui(13), weight="bold"),
+                            ft.Text(
+                                "Choose a PNG, JPG, JPEG, or WEBP image up to 5 MB.",
+                                size=ui(9.5),
+                                color="#6B7A90",
+                            ),
+                        ], spacing=2, expand=True),
+                    ], spacing=12),
+                    ft.Divider(height=ui(10)),
+                    name_field,
+                    ft.Row([
+                        ft.Container(content=path_field, expand=True),
+                        browse_button,
+                    ], spacing=7),
+                    selected_text,
+                    error_text,
+                ], spacing=8, tight=True),
             ),
             actions=[
-                ft.TextButton("Cancel", on_click=lambda e: close_dialog(admin_login_dialog)),
-                ft.Button("Login", bgcolor="#2563EB", color="white", on_click=attempt_login)
-            ]
-        )
-        open_dialog(admin_login_dialog)
-
-    def open_intervenor_rating_dialog(case_code, current_sector="Others / General", current_sentiment="Neutral", on_complete=None):
-        role_dropdown = ft.Dropdown(
-            label="Evaluator Category",
-            value="Barangay Official / Administrator",
-            options=[
-                ft.dropdown.Option("Barangay Official / Administrator"),
-                ft.dropdown.Option("Domain Expert in NLP & Local Governance"),
-                ft.dropdown.Option("Community Intervenor / Resident Representative"),
+                ft.TextButton(content=ft.Text("Remove Photo", size=ui(13.5)), on_click=remove_photo),
+                ft.TextButton(content=ft.Text("Cancel", size=ui(13.5)), on_click=lambda ev: close_dialog(profile_dlg)),
+                ft.Button(content=ft.Text("Save Profile", size=ui(14.5)), bgcolor="#2F5DA8", color="white", on_click=save_profile),
             ],
-            text_size=11,
-            dense=True
+        )
+        open_dialog(profile_dlg)
+
+    def toggle_portal_theme(portal: str):
+        key = f"{portal}_dark"
+        ui_preferences[key] = not bool(ui_preferences.get(key, False))
+        save_ui_preferences()
+        set_active_view(portal)
+
+    def request_admin_access(target_view="admin"):
+        """Require a real database-backed Admin/Officer account.
+
+        On a fresh database, the first authorized account can be created from the
+        setup dialog. After that, every Admin entry requires username/password.
+        """
+        first_setup = database.count_active_admins() == 0
+        username_field = ft.TextField(
+            label="Admin username" if first_setup else "Username",
+            width=330,
+            autofocus=True,
+            hint_text="e.g. barangayadmin",
+        )
+        display_name_field = ft.TextField(
+            label="Display name",
+            width=330,
+            hint_text="e.g. Barangay Administrator",
+        )
+        password_field = ft.TextField(
+            label="Password",
+            password=True,
+            can_reveal_password=True,
+            width=330,
+        )
+        confirm_field = ft.TextField(
+            label="Confirm password",
+            password=True,
+            can_reveal_password=True,
+            width=330,
+        )
+        login_error = ft.Text("", color="#EF4444", size=ui(11))
+
+        def verify_or_create(e):
+            username = (username_field.value or "").strip()
+            password = password_field.value or ""
+            if first_setup:
+                if not username:
+                    login_error.value = "Username is required."
+                    page.update()
+                    return
+                if len(password) < 8:
+                    login_error.value = "Password must be at least 8 characters."
+                    page.update()
+                    return
+                if password != (confirm_field.value or ""):
+                    login_error.value = "Passwords do not match."
+                    page.update()
+                    return
+                try:
+                    database.create_or_update_user(
+                        username,
+                        password,
+                        role="admin",
+                        display_name=(display_name_field.value or username).strip(),
+                        actor="First-run setup",
+                        is_super_admin=True,
+                    )
+                    user = database.authenticate_user(username, password)
+                except Exception as exc:
+                    login_error.value = f"Could not create account: {exc}"
+                    page.update()
+                    return
+            else:
+                user = database.authenticate_user(username, password)
+
+            if not user:
+                login_error.value = "Invalid username or password."
+                page.update()
+                return
+
+            session_user["user"] = user
+            close_dialog(login_dialog)
+            set_active_view(target_view)
+            show_toast(f"Welcome, {user.get('display_name') or user.get('username')}.")
+
+        fields = [
+            ft.Text(
+                "Create the first Super Admin account for this database."
+                if first_setup
+                else "Authorized Barangay officials and staff only.",
+                size=ui(11),
+                color="#64748B",
+            ),
+            username_field,
+        ]
+        if first_setup:
+            fields.append(display_name_field)
+        fields.append(password_field)
+        if first_setup:
+            fields.append(confirm_field)
+        fields.append(login_error)
+
+        login_dialog = ft.AlertDialog(
+            title=ft.Row([
+                ico("lock_outline", size=ui(22), color="#2563EB"),
+                ft.Text(
+                    "First Super Admin Setup" if first_setup else "Barangay Staff Login",
+                    size=ui(15),
+                    weight="bold",
+                ),
+            ], spacing=8),
+            content=ft.Container(
+                width=370,
+                content=ft.Column(fields, spacing=8, tight=True),
+            ),
+            actions=[
+                ft.TextButton(content=ft.Text("Cancel", size=ui(13.5)), on_click=lambda e: close_dialog(login_dialog)),
+                ft.Button(
+                    "Create Super Admin" if first_setup else "Sign In",
+                    bgcolor="#2563EB",
+                    color="white",
+                    on_click=verify_or_create,
+                ),
+            ],
+        )
+        open_dialog(login_dialog)
+
+    def open_intervenor_rating_dialog(case_code, current_sector="Others / General", current_sentiment="Neutral", on_complete=None, resident_feedback=False):
+        if not case_code:
+            show_toast("Select or submit a case before opening the evaluation rubric.")
+            return
+        role_dropdown = ft.Dropdown(
+            label="Evaluator",
+            value="Resident" if resident_feedback else "Administrator",
+            options=[
+                ft.dropdown.Option("Administrator"),
+                ft.dropdown.Option("Domain Expert"),
+                ft.dropdown.Option("Resident"),
+            ],
+            text_size=ui(11),
+            dense=True,
+            disabled=False,
         )
 
         sent_slider = ft.Slider(min=1, max=5, divisions=4, value=5, label="{value} Stars")
@@ -1316,14 +1801,14 @@ def main(page: ft.Page):
         rec_slider = ft.Slider(min=1, max=5, divisions=4, value=5, label="{value} Stars")
         sus_slider = ft.Slider(min=1, max=5, divisions=4, value=5, label="{value} Stars")
         notes_field = ft.TextField(
-            label="Qualitative Comments & Observations",
-            multiline=True, min_lines=2, max_lines=3, text_size=11,
-            hint_text="Enter comments on plausibility, legal grounding, or tone..."
+            label="Qualitative Comments & Observations / Komento at Obserbasyon",
+            multiline=True, min_lines=2, max_lines=3, text_size=ui(11),
+            hint_text="Enter comments on plausibility, legal grounding, or tone... / Ilagay ang iyong komento sa katotohanan, batayang legal, at tono ng sagot...",
         )
 
-        def submit_rating(_e):
+        def submit_rating(e):
             record_accuracy_rating(
-                case_code=case_code or "#FC-DEMO",
+                case_code=case_code,
                 evaluator_group=role_dropdown.value,
                 sent_acc=int(sent_slider.value),
                 sec_corr=int(sec_slider.value),
@@ -1332,40 +1817,49 @@ def main(page: ft.Page):
                 notes=notes_field.value or "Evaluated via Intervenor Rubric"
             )
             close_dialog(rating_dlg)
-            show_toast(f"✓ Recorded Community Intervenor Rating for {case_code} to Database!")
+            show_toast(f"Feedback recorded for {case_code}.")
             if on_complete:
                 on_complete()
 
         rating_dlg = ft.AlertDialog(
+            modal=True,
+            scrollable=True,
             title=ft.Row([
-                ico("star", size=22, color="#F59E0B"),
-                ft.Text("Community Intervenor Accuracy Rating (Human Rubric)", size=14, weight="bold")
+                ico("star", size=ui(22), color="#F59E0B"),
+                ft.Text("Resident Feedback" if resident_feedback else "Case Evaluation", size=ui(14), weight="bold")
             ], spacing=8),
             content=ft.Container(
                 width=480,
                 content=ft.Column([
-                    ft.Text(f"Case Target: {case_code} | Sector: {current_sector} | Sentiment: {current_sentiment}", size=11, color="#2563EB", weight="bold"),
-                    ft.Text("Rating scale: 1 (Strongly Disagree) to 5 (Strongly Agree) for municipal decision support evaluation.", size=10, color="#64748B", italic=True),
-                    ft.Divider(height=10),
+                    ft.Text(f"Case Target: {case_code} | Sector: {current_sector} | Sentiment: {current_sentiment}", size=ui(11), color="#2563EB", weight="bold"),
+                    ft.Text(
+                        "Cohen's κ needs two rater groups on the same case (Administrator and Domain Expert for the 30-case pack)."
+                        if not resident_feedback
+                        else "Select whether the evaluator is a Resident, Administrator, or Domain Expert, then rate the case.",
+                        size=ui(10),
+                        color="#64748B",
+                        italic=True,
+                    ),
+                    ft.Divider(height=ui(10)),
                     role_dropdown,
                     ft.Row([
-                        ft.Text("1. Sentiment Accuracy (1–5):", size=10.5, weight="bold", expand=True),
-                        ft.Text("Tone matches native language & cultural context", size=9, color="#64748B")
+                        ft.Text("1. Sentiment Accuracy / Katumpakan ng Sentimyento (1–5):", size=ui(10.5), weight="bold", expand=True),
+                        ft.Text("Tone matches native language & cultural context", size=ui(9), color="#64748B")
                     ]),
                     sent_slider,
                     ft.Row([
-                        ft.Text("2. Sector Correctness (1–5):", size=10.5, weight="bold", expand=True),
-                        ft.Text("Sector fits problem stated by resident", size=9, color="#64748B")
+                        ft.Text("2. Sector Correctness / Tugma ng Sektor (1–5):", size=ui(10.5), weight="bold", expand=True),
+                        ft.Text("Sector fits problem stated by resident", size=ui(9), color="#64748B")
                     ]),
                     sec_slider,
                     ft.Row([
-                        ft.Text("3. Recommendation Relevance (1–5):", size=10.5, weight="bold", expand=True),
-                        ft.Text("Administrative recommendation is legally sound & appropriate", size=9, color="#64748B")
+                        ft.Text("3. Recommendation Relevance / Kaugnayan ng Rekomendasyon (1–5):", size=ui(10.5), weight="bold", expand=True),
+                        ft.Text("Administrative recommendation is legally sound & appropriate", size=ui(9), color="#64748B")
                     ]),
                     rec_slider,
                     ft.Row([
-                        ft.Text("4. System Usability (SUS) (1–5):", size=10.5, weight="bold", expand=True),
-                        ft.Text("Interface is responsive, intuitive, and accessible", size=9, color="#64748B")
+                        ft.Text("4. System Usability (SUS) / Kakayahang Gamitin ng System (1–5):", size=ui(10.5), weight="bold", expand=True),
+                        ft.Text("Interface is responsive, intuitive, and accessible", size=ui(9), color="#64748B")
                     ]),
                     sus_slider,
                     notes_field
@@ -1373,254 +1867,21 @@ def main(page: ft.Page):
                 height=430
             ),
             actions=[
-                ft.TextButton("Cancel", on_click=lambda e: close_dialog(rating_dlg)),
-                ft.Button("Submit Rating (Record to DB)", bgcolor="#2563EB", color="white", on_click=submit_rating)
+                ft.TextButton(content=ft.Text("Cancel", size=ui(13.5)), on_click=lambda e: close_dialog(rating_dlg)),
+                ft.Button(content=ft.Text("Submit Rating / Isumite ang Rating", size=ui(14.5)), bgcolor="#2563EB", color="white", on_click=submit_rating)
             ]
         )
         open_dialog(rating_dlg)
 
-    def open_profile_settings_dialog(user_id):
-        """Compact, login-themed profile editor for logged-in officials."""
-        user_data = database.get_user_by_id(user_id) if user_id else None
-        if not user_data:
-            show_toast("Sign in as an official to manage your profile.")
-            return
-
-        pending_photo = {"value": user_data.get("profile_picture")}
-
-        def compact_field(label, icon, *, value="", password=False, read_only=False, hint=""):
-            return ft.TextField(
-                label=label,
-                hint_text=hint,
-                value=value,
-                prefix_icon=icon,
-                password=password,
-                can_reveal_password=password,
-                read_only=read_only,
-                bgcolor=LOGIN_INPUT_BG,
-                border_color=LOGIN_INPUT_BORDER,
-                focused_border_color=LOGIN_INPUT_FOCUS,
-                color=LOGIN_TEXT_DARK,
-                cursor_color=LOGIN_TEXT_DARK,
-                label_style=ft.TextStyle(color=LOGIN_TEXT_BODY, size=11),
-                text_style=ft.TextStyle(color=LOGIN_TEXT_DARK, size=13),
-                border_radius=8,
-                height=46,
-                dense=True,
-            )
-
-        preview_avatar = ft.Container()
-        preview_name = ft.Text(
-            "", size=14, weight="bold", color=LOGIN_TEXT_DARK,
-            text_align=ft.TextAlign.CENTER, expand=True
-        )
-        preview_role = ft.Text("", size=11, color=LOGIN_TEXT_BODY)
-
-        username_field = compact_field(
-            "Username", ft.Icons.PERSON, value=user_data.get("username") or "", read_only=True
-        )
-        fullname_field = compact_field(
-            "Display name", ft.Icons.BADGE, value=user_data.get("full_name") or ""
-        )
-        fullname_field.width = 300
-        designation_field = compact_field(
-            "Designation",
-            ft.Icons.WORK_OUTLINE,
-            value=user_data.get("designation") or "",
-            hint="Captain, Secretary, Lupon…",
-        )
-        password_field = compact_field("New password (optional)", ft.Icons.LOCK, password=True)
-        confirm_password_field = compact_field("Confirm new password", ft.Icons.LOCK, password=True)
-        confirm_password_field.visible = False
-        message = ft.Text("", size=11, color=LOGIN_TEXT_BODY)
-
-        def refresh_preview(_e=None):
-            name = (fullname_field.value or "").strip() or (user_data.get("username") or "")
-            role = (designation_field.value or "").strip() or "Barangay official"
-            preview_name.value = name
-            preview_role.value = role
-            preview_avatar.content = make_user_avatar(
-                {
-                    "full_name": name,
-                    "username": user_data.get("username") or "",
-                    "profile_picture": pending_photo["value"],
-                },
-                radius=26,
-            )
-            typing_password = bool((password_field.value or "").strip())
-            confirm_password_field.visible = typing_password
-            page.update()
-
-        def on_photo_picked(e: ft.FilePickerResultEvent):
-            if not e.files:
-                message.value = "Photo selection cancelled."
-                message.color = LOGIN_TEXT_MUTED
-                page.update()
-                return
-            chosen = e.files[0]
-            raw = chosen.bytes
-            if raw is None and chosen.path:
-                try:
-                    raw = Path(chosen.path).read_bytes()
-                except OSError:
-                    raw = None
-            if not raw:
-                message.value = "Could not read that image. Try a smaller JPG or PNG."
-                message.color = LOGIN_ERROR
-                page.update()
-                return
-            if len(raw) > 2 * 1024 * 1024:
-                message.value = "Please choose a photo under 2 MB."
-                message.color = LOGIN_ERROR
-                page.update()
-                return
-            mime = "image/png" if (chosen.name or "").lower().endswith(".png") else "image/jpeg"
-            pending_photo["value"] = f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
-            message.value = f"Photo ready: {chosen.name}"
-            message.color = LOGIN_SUCCESS
-            refresh_preview()
-
-        profile_picker_cb["fn"] = on_photo_picked
-        refresh_preview()
-
-        def save_profile(_e):
-            full_name = (fullname_field.value or "").strip()
-            designation = (designation_field.value or "").strip()
-            password = (password_field.value or "").strip()
-            confirm_password = (confirm_password_field.value or "").strip()
-            if not full_name:
-                message.value = "Display name is required."
-                message.color = LOGIN_ERROR
-                page.update()
-                return
-            if password and password != confirm_password:
-                message.value = "New passwords do not match."
-                message.color = LOGIN_ERROR
-                page.update()
-                return
-            payload = {
-                "full_name": full_name,
-                "designation": designation,
-                "profile_picture": pending_photo["value"],
-            }
-            if password:
-                payload["password"] = password
-            success = update_user_profile(user_id, **payload)
-            if success:
-                if current_user and current_user.get("user_id") == user_id:
-                    current_user["full_name"] = full_name
-                    current_user["designation"] = designation
-                    current_user["profile_picture"] = pending_photo["value"]
-                show_toast("Profile updated.")
-                close_dialog(profile_dialog)
-                set_active_view("admin")
-            else:
-                message.value = "Could not save profile."
-                message.color = LOGIN_ERROR
-                page.update()
-
-        fullname_field.on_change = refresh_preview
-        designation_field.on_change = refresh_preview
-        password_field.on_change = refresh_preview
-
-        photo_btn = ft.Button(
-            content=ft.Text("Change photo", size=12, weight="w500", color=LOGIN_NAVY),
-            bgcolor="#EEF2F7",
-            color=LOGIN_NAVY,
-            height=34,
-            style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=8)),
-            action=ft.PickFiles(
-                profile_file_picker,
-                dialog_title="Choose profile photo",
-                file_type=ft.FilePickerFileType.IMAGE,
-                allowed_extensions=["jpg", "jpeg", "png", "gif", "webp"],
-                allow_multiple=False,
-                with_data=True,
-            ),
-        )
-
-        profile_dialog = ft.AlertDialog(
-            bgcolor="#FFFFFF",
-            shape=ft.RoundedRectangleBorder(radius=16),
-            title=ft.Row(
-                [
-                    ft.Container(
-                        width=32,
-                        height=32,
-                        border_radius=8,
-                        bgcolor=LOGIN_NAVY,
-                        alignment=ft.Alignment.CENTER,
-                        content=ico("person", size=16, color="white"),
-                    ),
-                    ft.Text("Profile Settings", size=16, weight="bold", color=LOGIN_TEXT_DARK),
-                ],
-                spacing=10,
-                alignment=ft.MainAxisAlignment.CENTER,
-            ),
-            content=ft.Container(
-                width=360,
-                content=ft.Column(
-                    [
-                        ft.Container(
-                            bgcolor=LOGIN_INPUT_BG,
-                            border=ft.Border.all(1, LOGIN_CARD_BORDER),
-                            border_radius=12,
-                            padding=10,
-                            content=ft.Row(
-                                [
-                                    preview_avatar,
-                                    ft.Column(
-                                        [preview_name, preview_role, photo_btn],
-                                        spacing=2,
-                                        tight=True,
-                                        expand=True,
-                                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                                    ),
-                                ],
-                                spacing=12,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
-                        ),
-                        username_field,
-                        ft.Container(
-                            width=360,
-                            alignment=ft.Alignment.CENTER,
-                            content=fullname_field,
-                        ),
-                        designation_field,
-                        password_field,
-                        confirm_password_field,
-                        message,
-                    ],
-                    spacing=8,
-                    tight=True,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
-            ),
-            actions=[
-                ft.TextButton(
-                    "Cancel",
-                    style=ft.ButtonStyle(color=LOGIN_TEXT_BODY),
-                    on_click=lambda e: close_dialog(profile_dialog),
-                ),
-                ft.Button(
-                    content=ft.Text("Save changes", weight="bold", size=13, color="white"),
-                    bgcolor=LOGIN_NAVY,
-                    color="white",
-                    height=42,
-                    style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                    on_click=save_profile,
-                ),
-            ],
-            actions_alignment=ft.MainAxisAlignment.CENTER,
-        )
-        open_dialog(profile_dialog)
-
     def open_blgu_validation_dialog():
+        eval_stats = database.get_evaluation_stats()
+        rag_stats = database.get_rag_evaluation_stats()
+        kappa_lines = _kappa_lines(eval_stats)
+        realism = eval_stats.get("overall_avg") if eval_stats.get("total") else None
         blgu_dlg = ft.AlertDialog(
             title=ft.Row([
-                ico("verified", size=24, color="#10B981"),
-                ft.Text("System Validation & RA 10173 Compliance", size=14, weight="bold")
+                ico("verified", size=ui(24), color="#10B981"),
+                ft.Text("LGU System Validation & RA 10173 Compliance", size=ui(14), weight="bold")
             ], spacing=8),
             content=ft.Container(
                 width=500,
@@ -1628,30 +1889,40 @@ def main(page: ft.Page):
                     ft.Container(
                         bgcolor="#ECFDF5", border=ft.Border.all(1, "#A7F3D0"), border_radius=6, padding=10,
                         content=ft.Column([
-                            ft.Text("SYSTEM VALIDATION STATUS", size=10, weight="bold", color="#065F46"),
-                            ft.Text("Scope: Barangay Governance Decision Support Framework", size=11, weight="bold", color="#047857"),
-                            ft.Text("Validation Instrument: Realism & Plausibility Rating Rubric across Summons & Inquiries", size=10, color="#065F46"),
-                            ft.Text("Realism Plausibility Score: 4.85 / 5.0 (Certified Plausible & Representative)", size=10.5, weight="bold", color="#047857"),
+                            ft.Text("LOCAL GOVERNMENT UNIT SYSTEM VALIDATION", size=ui(10), weight="bold", color="#065F46"),
+                            ft.Text("Scope: Barangay Governance Decision Support Framework", size=ui(11), weight="bold", color="#047857"),
+                            ft.Text("Validation Instrument: Realism & Plausibility Rating Rubric across Summons & Inquiries", size=ui(10), color="#065F46"),
+                            ft.Text(
+                                f"Recorded rubric average: {realism:.2f} / 5.0 from {eval_stats.get('total', 0)} ratings"
+                                if realism else "Recorded rubric average: Not evaluated",
+                                size=ui(10.5), weight="bold", color="#047857"
+                            ),
+                            ft.Text(kappa_lines[0], size=ui(10), color="#065F46"),
+                            ft.Text(kappa_lines[1], size=ui(10), color="#065F46"),
+                            ft.Text(
+                                f"RAGAS faithfulness: {rag_stats['faithfulness']:.0%}" if rag_stats.get("faithfulness") is not None else "RAGAS faithfulness: Not evaluated",
+                                size=ui(10), color="#065F46"
+                            ),
                         ], spacing=2)
                     ),
-                    ft.Divider(height=10),
-                    ft.Text("DATA PRIVACY ACT OF 2012 (RA 10173) AUDIT:", size=10.5, weight="bold", color="#1E293B"),
-                    ft.Text("• Shift to Synthetic Dataset: Raw personal records protected from disclosure.", size=10, color="#475569"),
-                    ft.Text("• Pseudonymized Identifiers: Masked to standard citizen tokens.", size=10, color="#475569"),
-                    ft.Text("• Microsoft Presidio Scrubbing: 0 PII leaks (phone numbers, full names, precise addresses).", size=10, color="#475569"),
-                    ft.Divider(height=10),
-                    ft.Text("DATASET ALLOCATION (500 RECORDS):", size=10.5, weight="bold", color="#1E293B"),
-                    ft.Text("• Health & Sanitation: 100 entries (80 synthetic + 20 augmented)", size=10, color="#475569"),
-                    ft.Text("• Public Safety: 100 entries (70 synthetic + 30 augmented)", size=10, color="#475569"),
-                    ft.Text("• Public Infrastructure: 100 entries (90 synthetic + 10 augmented)", size=10, color="#475569"),
-                    ft.Text("• Peace & Order: 100 entries (60 synthetic + 40 augmented)", size=10, color="#475569"),
-                    ft.Text("• Others / General: 100 entries (50 synthetic + 50 augmented)", size=10, color="#475569"),
-                    ft.Text("• Split: 70% Train (350), 15% Validation (75), 15% Testing (75)", size=10, color="#475569"),
+                    ft.Divider(height=ui(10)),
+                    ft.Text("DATA PRIVACY ACT OF 2012 (RA 10173) AUDIT:", size=ui(10.5), weight="bold", color="#1E293B"),
+                    ft.Text("• Shift to Synthetic Dataset: Raw personal records protected from disclosure.", size=ui(10), color="#475569"),
+                    ft.Text("• Pseudonymized Identifiers: Masked to standard citizen tokens.", size=ui(10), color="#475569"),
+                    ft.Text("• Intake scrubbing: Microsoft Presidio when installed, otherwise local phone/email/address/name masks.", size=ui(10), color="#475569"),
+                    ft.Divider(height=ui(10)),
+                    ft.Text("MUNICIPAL DATASET ALLOCATION (500 RECORDS):", size=ui(10.5), weight="bold", color="#1E293B"),
+                    ft.Text("• Health & Sanitation: 100 entries (80 synthetic + 20 augmented)", size=ui(10), color="#475569"),
+                    ft.Text("• Public Safety: 100 entries (70 synthetic + 30 augmented)", size=ui(10), color="#475569"),
+                    ft.Text("• Public Infrastructure: 100 entries (90 synthetic + 10 augmented)", size=ui(10), color="#475569"),
+                    ft.Text("• Peace & Order: 100 entries (60 synthetic + 40 augmented)", size=ui(10), color="#475569"),
+                    ft.Text("• Others / General: 100 entries (50 synthetic + 50 augmented)", size=ui(10), color="#475569"),
+                    ft.Text("• Split: 70% Train (350), 15% Validation (75), 15% Testing (75)", size=ui(10), color="#475569"),
                 ], spacing=6, tight=True, scroll=ft.ScrollMode.AUTO),
                 height=380
             ),
             actions=[
-                ft.TextButton("Close", on_click=lambda e: close_dialog(blgu_dlg))
+                ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(blgu_dlg))
             ]
         )
         open_dialog(blgu_dlg)
@@ -1665,6 +1936,7 @@ def main(page: ft.Page):
         "confidence": "—",
         "status": "Ready",
         "precedent": None,
+        "tracking_pin": None,
     }
 
     # Preserved resident chat history across tab switches
@@ -1673,7 +1945,7 @@ def main(page: ft.Page):
         {
             "role": "bot",
             "kind": "welcome",
-            "text": "Good day! 👋 I am BRGYSentiSense, your AI Decision Support Assistant. You can report your complaints, concerns, or feedback here in Bikol, Filipino, or English."
+            "text": "Welcome to the Barangay Decision Support System Resident Feedback Portal. You may submit a complaint, concern, or service inquiry in Bikol, Filipino, or English."
         },
         {
             "role": "bot",
@@ -1687,245 +1959,477 @@ def main(page: ft.Page):
     # FIGURE 1: RESIDENT FEEDBACK CHATBOT (LIGHT THEME)
     # ------------------------------------------------------------
     def build_resident_portal():
-        page.theme_mode = ft.ThemeMode.LIGHT
-        page.bgcolor = "#F8FAFC"
+        dark_mode = bool(ui_preferences.get("resident_dark", False))
+        page.theme_mode = ft.ThemeMode.DARK if dark_mode else ft.ThemeMode.LIGHT
 
-        CARD_BG = "#FFFFFF"
-        BORDER_COLOR = "#E2E8F0"
-        TEXT_DARK = "#0F172A"
-        TEXT_MUTED = "#64748B"
-        PRIMARY_BLUE = "#2563EB"
-        CHIP_BG = "#EFF6FF"
+        # SSS-inspired civic portal palette with a restrained dark-mode variant.
+        PAGE_BG = "#0F1722" if dark_mode else "#EAF3FA"
+        CARD_BG = "#151F2D" if dark_mode else "#FFFFFF"
+        HEADER_BG = "#111A27" if dark_mode else "#FFFFFF"
+        BORDER_COLOR = "#2A394B" if dark_mode else "#D8E4EF"
+        TEXT_DARK = "#E7EDF5" if dark_mode else "#22324A"
+        TEXT_MUTED = "#9AA9BC" if dark_mode else "#6B7A90"
+        TEXT_SECONDARY = "#AAB7C7" if dark_mode else "#53657D"
+        PRIMARY_BLUE = "#79A8F2" if dark_mode else "#2F5DA8"
+        PRIMARY_BLUE_DARK = "#D8E5F8" if dark_mode else "#254B88"
+        SOFT_BLUE = "#1A2738" if dark_mode else "#EAF3FA"
+        CHIP_BG = "#1B2A3D" if dark_mode else "#F2F7FC"
+        SURFACE_ALT = "#192433" if dark_mode else "#F7FAFD"
+        NEUTRAL_BG = "#202D3E" if dark_mode else "#F1F5F9"
+        SUCCESS_BG = "#17352E" if dark_mode else "#ECFDF5"
+        WARNING_BG = "#3A2F1D" if dark_mode else "#FEF3C7"
+        DANGER_BG = "#3B2328" if dark_mode else "#FEE2E2"
+        SUCCESS_TEXT = "#8FD3B9" if dark_mode else "#047857"
+        WARNING_TEXT = "#D9B875" if dark_mode else "#D97706"
+        DANGER_TEXT = "#E39B9B" if dark_mode else "#DC2626"
+        page.bgcolor = PAGE_BG
 
-        def show_my_complaints():
-            user_cases = fetch_all_complaints()[:8]
-            if not user_cases:
-                show_toast("No complaints logged in the system yet.")
-                return
-            items = []
-            for uc in user_cases:
-                st = uc.get("status", "Pending")
-                status_color = "#DC2626" if st == "Escalated" else ("#10B981" if st in ("Resolved", "Approved") else "#D97706")
-                st_bg = "#FEE2E2" if st == "Escalated" else ("#ECFDF5" if st in ("Resolved", "Approved") else "#FEF3C7")
-                
-                # Priority color
-                prio = uc.get("priority", "Medium")
-                prio_col = "#DC2626" if prio == "Urgent" else ("#F59E0B" if prio == "High" else "#2563EB")
-                
-                # Timeline stage
-                stage_text = "Step 4: Resolved by Committee" if st in ("Resolved", "Approved") else ("Step 3: Escalated to Captain" if st == "Escalated" else "Step 2: AI Triaged & Assigned")
-                stage_color = "#10B981" if st in ("Resolved", "Approved") else ("#DC2626" if st == "Escalated" else "#2563EB")
+        def go_to_resident_auth(mode="resident"):
+            gateway_mode["value"] = mode
+            set_active_view("gateway")
 
-                items.append(
-                    ft.Container(
-                        padding=12, border=make_border(BORDER_COLOR), border_radius=8, bgcolor="#F8FAFC",
-                        content=ft.Column([
-                            ft.Row([
-                                ft.Row([
-                                    ft.Text(uc["case_code"], weight="bold", size=12, color=PRIMARY_BLUE),
-                                    ft.Container(
-                                        content=ft.Text(prio, weight="bold", size=8.5, color="white"),
-                                        bgcolor=prio_col, padding=ft.Padding.only(left=5, right=5, top=1, bottom=1), border_radius=4
-                                    )
-                                ], spacing=6),
-                                ft.Container(
-                                    content=ft.Text(st, weight="bold", size=9, color=status_color),
-                                    bgcolor=st_bg, padding=ft.Padding.only(left=6, right=6, top=2, bottom=2), border_radius=4
-                                )
-                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                            
-                            ft.Text(f'"{uc["raw_text"]}"', size=11, color=TEXT_DARK),
-                            
-                            # Real-time tracking status stepper
-                            ft.Container(
-                                bgcolor="#EFF6FF", border=ft.Border.all(1, "#DBEAFE"), border_radius=4, padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-                                content=ft.Row([
-                                    ico("timeline", size=13, color=stage_color),
-                                    ft.Text(f"Tracking Status: {stage_text}", size=9.5, weight="bold", color=stage_color)
-                                ], spacing=5)
-                            ),
-
-                            ft.Row([
-                                ft.Text(f"Sector: {uc.get('sector', 'General')}", size=9, color=TEXT_MUTED),
-                                ft.Text(f"Sentiment: {uc.get('sentiment', 'Neutral')} ({uc.get('score', 0):.2f})", size=9, color=TEXT_MUTED),
-                                ft.Text(f"Date: {str(uc.get('submitted_at', ''))[:10]}", size=9, color=TEXT_MUTED),
-                            ], spacing=10),
-                            
-                            ft.Text(f"Legal SOP: {str(uc.get('precedent', 'General Barangay Redress'))[:55]}...", size=8.5, color=TEXT_MUTED, italic=True)
-                        ], spacing=4)
-                    )
-                )
-
+        def show_guest_account_prompt():
             dlg = ft.AlertDialog(
-                title=ft.Row([
-                    ico("assignment", size=20, color=PRIMARY_BLUE),
-                    ft.Text("My Submitted Complaints & Live Tracking", weight="bold", size=14)
-                ], spacing=8),
+                title=ft.Text("Keep your complaint history", weight="bold", color=TEXT_DARK),
                 content=ft.Container(
-                    width=520,
-                    content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=10),
-                    height=380
+                    width=410,
+                    content=ft.Column([
+                        ft.Text(
+                            "Guest access does not require registration. Your current cases can still be tracked using the Case ID and private PIN.",
+                            size=ui(10.5), color=TEXT_DARK,
+                        ),
+                        ft.Text(
+                            "Create an account only if you want your complaints and status history to appear automatically whenever you sign in.",
+                            size=ui(10), color=TEXT_MUTED,
+                        ),
+                    ], spacing=8, tight=True),
                 ),
                 actions=[
-                    ft.TextButton("Close", on_click=lambda e: close_dialog(dlg))
-                ]
+                    ft.TextButton(content=ft.Text("Continue as Guest", size=ui(13.5)), on_click=lambda e: close_dialog(dlg)),
+                    ft.TextButton(content=ft.Text("Sign In", size=ui(13.5)), on_click=lambda e: (close_dialog(dlg), go_to_resident_auth("resident"))),
+                    ft.Button(content=ft.Text("Create Account", size=ui(14.5)), bgcolor=PRIMARY_BLUE, color="white", on_click=lambda e: (close_dialog(dlg), go_to_resident_auth("register"))),
+                ],
             )
             open_dialog(dlg)
 
-        # 1. Left Sidebar Navigation
-        resident_sidebar = ft.Container(
-            width=230,
-            bgcolor=CARD_BG,
-            border=ft.Border.only(right=ft.BorderSide(1, BORDER_COLOR)),
-            padding=15,
-            content=ft.Column([
-                ft.Row([
-                    ico("smart_toy", size=28, color=PRIMARY_BLUE),
-                    ft.Column([
-                        ft.Text("BRGYSentiSense", size=15, weight="bold", color=TEXT_DARK),
-                        ft.Text("Barangay DSS | AI Feedback", size=9, color=TEXT_MUTED)
-                    ], spacing=0)
-                ]),
-                ft.Divider(height=16, color=BORDER_COLOR),
+        def _resident_cases_for_session():
+            cases_by_id = {}
+            user = resident_user.get("user")
+            if user:
+                try:
+                    for case in database.list_resident_complaints(user["id"]):
+                        cases_by_id[case["id"]] = case
+                except Exception as exc:
+                    print(f"[RESIDENT CASES WARNING] {exc}", flush=True)
 
-                ft.Text("NAVIGATION", size=9, weight="bold", color=TEXT_MUTED),
-                ft.Container(
-                    content=ft.Row([
-                        ico("chat_bubble_outline", size=16, color=PRIMARY_BLUE),
-                        ft.Text("Chat / Report", color=PRIMARY_BLUE, weight="bold", size=12),
-                        ft.Container(expand=True),
-                        ft.Container(
-                            content=ft.Text("1", size=9, color="white", weight="bold"),
-                            bgcolor=PRIMARY_BLUE, padding=ft.Padding.only(left=6, right=6, top=1, bottom=1),
-                            border_radius=8
-                        )
-                    ]),
-                    bgcolor="#EFF6FF", padding=10, border_radius=6,
-                    on_click=lambda e: set_active_view("resident")
-                ),
-                ft.Container(
-                    content=ft.Row([
-                        ico("assignment_outlined", size=16, color=TEXT_MUTED),
-                        ft.Text("My Complaints", color=TEXT_MUTED, size=12)
-                    ]),
-                    padding=10,
-                    on_click=lambda e: show_my_complaints()
-                ),
-                ft.Container(
-                    content=ft.Row([
-                        ico("notifications_none", size=16, color=TEXT_MUTED),
-                        ft.Text("Notifications", color=TEXT_MUTED, size=12),
-                        ft.Container(expand=True),
-                        ft.Container(
-                            content=ft.Text("3", size=9, color="white", weight="bold"),
-                            bgcolor=PRIMARY_BLUE, padding=ft.Padding.only(left=6, right=6, top=1, bottom=1),
-                            border_radius=8
-                        )
-                    ]),
-                    padding=10,
-                    on_click=lambda e: show_toast("You have 3 updates from the Barangay.")
-                ),
+            stale = []
+            for code, pin in resident_session_credentials.items():
+                case = database.get_case_by_tracking(code, pin)
+                if case:
+                    cases_by_id[case["id"]] = case
+                else:
+                    stale.append(code)
+            for code in stale:
+                resident_session_credentials.pop(code, None)
+            return sorted(cases_by_id.values(), key=lambda c: c.get("id", 0), reverse=True)
 
-                ft.Container(height=8),
-                ft.Text("ADMIN (BARANGAI DSS)", size=9, weight="bold", color=TEXT_MUTED),
-                ft.Container(
-                    content=ft.Row([
-                        ico("dashboard_customize", size=16, color=TEXT_MUTED),
-                        ft.Text("Dashboard", color=TEXT_MUTED, size=12),
-                        ft.Container(expand=True),
-                        ico("lock_outline", size=12, color=TEXT_MUTED),
-                    ]),
-                    padding=10, border_radius=6,
-                    on_click=lambda e: request_admin_access("admin")
-                ),
-                ft.Container(
-                    content=ft.Row([
-                        ico("folder_open", size=16, color=TEXT_MUTED),
-                        ft.Text("Case Logs", color=TEXT_MUTED, size=12),
-                        ft.Container(expand=True),
-                        ico("lock_outline", size=12, color=TEXT_MUTED),
-                    ]),
-                    padding=10,
-                    on_click=lambda e: request_admin_access("admin")
-                ),
-                ft.Container(
-                    content=ft.Row([
-                        ico("settings_outlined", size=16, color=TEXT_MUTED),
-                        ft.Text("Settings", color=TEXT_MUTED, size=12)
-                    ]),
-                    padding=10,
-                    on_click=lambda e: show_toast("Settings: Multilingual Tokenizer & API Configs")
-                ),
+        def _tracking_stage(status):
+            if status in ("Resolved",):
+                return "Resolved", "#2F7D67", "#EEF7F4"
+            if status in ("Assigned", "Approved"):
+                return "Assigned to Committee", "#2F5DA8", "#EEF4FA"
+            if status in ("Escalated", "Overridden"):
+                return status, "#A34A4A", "#FAEEEE"
+            return "Pending Review", "#9A6E2E", "#FBF6EA"
 
-                ft.Container(expand=True),
-                ft.Container(
-                    content=ft.Row([
-                        ico("swap_horiz", size=15, color=PRIMARY_BLUE),
-                        ft.Text("Exit to Portal Gateway", size=11, color=PRIMARY_BLUE, weight="bold")
-                    ], spacing=6, alignment=ft.MainAxisAlignment.CENTER),
-                    padding=8,
-                    border=ft.Border.all(1, "#BFDBFE"),
-                    border_radius=6,
-                    bgcolor="#EFF6FF",
-                    on_click=lambda e: set_active_view("gateway")
-                ),
-                ft.Container(height=4),
-                ft.Container(
-                    content=ft.Row([
-                        ft.CircleAvatar(content=ico("person", size=16, color="white"), bgcolor="#64748B", radius=14),
-                        ft.Column([
-                            ft.Text("Resident User", size=12, weight="bold", color=TEXT_DARK),
-                            ft.Text("Community Resident", size=9, color=TEXT_MUTED)
-                        ], spacing=0)
-                    ]),
-                    padding=8, bgcolor="#F1F5F9", border_radius=8
+        def show_resident_case_history(case):
+            history = database.get_case_history(case["id"])
+            timeline = []
+            for h in history:
+                timeline.append(
+                    ft.Container(
+                        padding=10,
+                        border=ft.Border.all(1, BORDER_COLOR),
+                        border_radius=7,
+                        bgcolor=SURFACE_ALT,
+                        content=ft.Column([
+                            ft.Row([
+                                ft.Text(h.get("new_status") or "Updated", size=ui(10.5), weight="bold", color=PRIMARY_BLUE),
+                                ft.Text(str(h.get("changed_at", "")).replace("T", " "), size=ui(8.5), color=TEXT_MUTED),
+                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                            ft.Text(h.get("notes") or "Case status updated.", size=ui(9.5), color=TEXT_DARK),
+                            ft.Text(f"Updated by: {h.get('changed_by') or 'System'}", size=ui(8.5), color=TEXT_MUTED),
+                        ], spacing=3),
+                    )
                 )
-            ], scroll=ft.ScrollMode.AUTO, expand=True, spacing=4)
+            if not timeline:
+                timeline.append(ft.Text("No status history recorded yet.", size=ui(10), color=TEXT_MUTED))
+            detail_dlg = ft.AlertDialog(
+                title=ft.Column([
+                    ft.Text(case.get("case_code", "Case"), size=ui(14), weight="bold", color=TEXT_DARK),
+                    ft.Text(case.get("status") or "Pending", size=ui(9.5), color=PRIMARY_BLUE),
+                ], spacing=1),
+                content=ft.Container(
+                    width=560, height=430,
+                    content=ft.Column([
+                        ft.Text("Complaint", size=ui(9), weight="bold", color=TEXT_MUTED),
+                        ft.Text(case.get("raw_text") or "", size=ui(11), color=TEXT_DARK),
+                        ft.Row([
+                            ft.Text(f"Sector: {case.get('sector') or '—'}", size=ui(9.5), color=TEXT_MUTED),
+                            ft.Text(f"Priority: {case.get('priority') or '—'}", size=ui(9.5), color=TEXT_MUTED),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Divider(color=BORDER_COLOR),
+                        ft.Text("Case History", size=ui(11), weight="bold", color=TEXT_DARK),
+                        ft.Column(timeline, spacing=7),
+                    ], spacing=7, scroll=ft.ScrollMode.AUTO),
+                ),
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(detail_dlg))],
+            )
+            open_dialog(detail_dlg)
+
+        def show_my_complaints():
+            user_cases = _resident_cases_for_session()
+            if not user_cases and resident_is_guest():
+                show_guest_account_prompt()
+                return
+            if not user_cases:
+                show_toast("No complaints are linked to this account yet.")
+                return
+            items = []
+            if resident_is_guest():
+                items.append(
+                    ft.Container(
+                        padding=10,
+                        border=ft.Border.all(1, BORDER_COLOR),
+                        border_radius=8,
+                        bgcolor=SOFT_BLUE,
+                        content=ft.Column([
+                            ft.Text("Guest session", size=ui(10.5), weight="bold", color=PRIMARY_BLUE_DARK),
+                            ft.Text(
+                                "These cases are available during this session. Save each Case ID and private PIN for later tracking, or create an account for persistent complaint history.",
+                                size=ui(9.5), color=TEXT_MUTED,
+                            ),
+                            ft.TextButton(content=ft.Text("Create an account", size=ui(13.5)), on_click=lambda e: go_to_resident_auth("register")),
+                        ], spacing=3),
+                    )
+                )
+            for uc in user_cases:
+                st = uc.get("status", "Pending")
+                stage_text, stage_color, stage_bg = _tracking_stage(st)
+                prio = uc.get("priority", "Medium")
+                prio_col = "#DC2626" if prio == "Urgent" else ("#F59E0B" if prio == "High" else "#2563EB")
+                items.append(
+                    ft.Container(
+                        padding=12, border=make_border(BORDER_COLOR), border_radius=8, bgcolor=SURFACE_ALT,
+                        content=ft.Column([
+                            ft.Row([
+                                ft.Row([
+                                    ft.Text(uc["case_code"], weight="bold", size=ui(12), color=PRIMARY_BLUE),
+                                    ft.Container(content=ft.Text(prio, weight="bold", size=ui(8.5), color="white"), bgcolor=prio_col, padding=ft.Padding.only(left=5, right=5, top=1, bottom=1), border_radius=4),
+                                ], spacing=6),
+                                ft.Text(st, weight="bold", size=ui(9), color=stage_color),
+                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                            ft.Text(f'"{uc["raw_text"]}"', size=ui(11), color=TEXT_DARK, max_lines=3, overflow=ft.TextOverflow.ELLIPSIS),
+                            ft.Container(
+                                bgcolor=stage_bg, border=ft.Border.all(1, "#DBEAFE"), border_radius=4,
+                                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                                content=ft.Row([
+                                    ico("timeline", size=ui(13), color=stage_color),
+                                    ft.Text(stage_text, size=ui(9.5), weight="bold", color=stage_color),
+                                ], spacing=5),
+                            ),
+                            ft.Row([
+                                ft.Text(f"Sector: {uc.get('sector', 'General')}", size=ui(9), color=TEXT_MUTED),
+                                ft.Text(f"Date: {str(uc.get('submitted_at', ''))[:10]}", size=ui(9), color=TEXT_MUTED),
+                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                            ft.Row([
+                                ft.Container(expand=True),
+                                ft.OutlinedButton(content=ft.Text("View History", size=ui(14)), on_click=lambda e, c=uc: show_resident_case_history(c)),
+                            ]),
+                        ], spacing=5),
+                    )
+                )
+            dlg = ft.AlertDialog(
+                title=ft.Row([ico("assignment", size=ui(20), color=PRIMARY_BLUE), ft.Text("My Complaints", weight="bold", size=ui(14))], spacing=8),
+                content=ft.Container(width=540, height=390, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=10)),
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(dlg))],
+            )
+            open_dialog(dlg)
+
+        def show_notifications():
+            cases = _resident_cases_for_session()
+            notifications = []
+            for case in cases:
+                history = database.get_case_history(case["id"])
+                for h in history:
+                    notifications.append((h.get("changed_at", ""), case["case_code"], h))
+            notifications.sort(key=lambda x: x[0], reverse=True)
+            items = []
+            for _, code, h in notifications[:30]:
+                new_status = h.get("new_status") or "Updated"
+                col = "#10B981" if new_status == "Resolved" else ("#DC2626" if new_status in ("Escalated", "Overridden") else PRIMARY_BLUE)
+                items.append(
+                    ft.Container(
+                        padding=10, border=make_border(BORDER_COLOR), border_radius=8, bgcolor=SURFACE_ALT,
+                        content=ft.Column([
+                            ft.Row([ft.Text(code, weight="bold", color=PRIMARY_BLUE), ft.Text(new_status, weight="bold", size=ui(10), color=col)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                            ft.Text(f"{h.get('old_status') or 'Submitted'} → {new_status}", size=ui(10.5), weight="bold", color=TEXT_DARK),
+                            ft.Text(h.get("notes") or "Case status updated.", size=ui(10), color=TEXT_MUTED),
+                            ft.Text(str(h.get("changed_at", "")).replace("T", " "), size=ui(9), color=TEXT_MUTED),
+                        ], spacing=3),
+                    )
+                )
+            if not items:
+                items = [ft.Text("No notifications for your tracked cases yet.", color=TEXT_MUTED)]
+            dlg = ft.AlertDialog(
+                title=ft.Row([ico("notifications", size=ui(20), color=PRIMARY_BLUE), ft.Text("Notifications", weight="bold", size=ui(14))], spacing=8),
+                content=ft.Container(width=520, height=380, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=8)),
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(dlg))],
+            )
+            open_dialog(dlg)
+
+        def show_track_case_dialog():
+            case_field = ft.TextField(label="Case ID", hint_text="BRGY-2026-000123", width=330)
+            pin_field = ft.TextField(label="Tracking PIN", password=True, can_reveal_password=True, width=330)
+            error_text = ft.Text("", color="#DC2626", size=ui(10))
+
+            def track_case(e):
+                code = (case_field.value or "").strip().upper()
+                pin = (pin_field.value or "").strip()
+                case = database.get_case_by_tracking(code, pin)
+                if not case:
+                    error_text.value = "Case ID or tracking PIN is incorrect."
+                    page.update()
+                    return
+                resident_session_credentials[code] = pin
+                if resident_user.get("user"):
+                    try:
+                        database.link_case_to_resident(code, pin, resident_user["user"]["id"])
+                    except Exception as exc:
+                        error_text.value = str(exc)
+                        page.update()
+                        return
+                current_session_case.update({
+                    "code": code,
+                    "sector": case.get("sector") or "—",
+                    "sentiment": case.get("sentiment") or "—",
+                    "language": "—",
+                    "confidence": case.get("confidence") or "—",
+                    "status": case.get("status") or "Pending",
+                    "precedent": case.get("precedent"),
+                    "tracking_pin": pin,
+                })
+                close_dialog(dlg)
+                show_toast(f"{code} linked to this session.")
+                set_active_view("resident")
+
+            dlg = ft.AlertDialog(
+                title=ft.Row([ico("search", size=ui(20), color=PRIMARY_BLUE), ft.Text("Track a Case", weight="bold", size=ui(14))], spacing=8),
+                content=ft.Container(width=360, content=ft.Column([
+                    ft.Text("Enter the Case ID and private tracking PIN given when the complaint was submitted.", size=ui(10.5), color=TEXT_MUTED),
+                    case_field, pin_field, error_text,
+                ], spacing=8, tight=True)),
+                actions=[
+                    ft.TextButton(content=ft.Text("Cancel", size=ui(13.5)), on_click=lambda e: close_dialog(dlg)),
+                    ft.Button(content=ft.Text("Track Case", size=ui(14.5)), bgcolor=PRIMARY_BLUE, color="white", on_click=track_case),
+                ],
+            )
+            open_dialog(dlg)
+
+        def show_privacy_dialog():
+            dlg = ft.AlertDialog(
+                title=ft.Row([ico("privacy_tip", size=ui(20), color=PRIMARY_BLUE), ft.Text("Privacy & Case Access", weight="bold", size=ui(14))], spacing=8),
+                content=ft.Container(width=500, content=ft.Column([
+                    ft.Text("Barangay Decision Support System supports both guest access and optional resident accounts.", size=ui(11), color=TEXT_DARK),
+                    ft.Text(
+                        "• Guest access does not require registration. Save your Case ID and private tracking PIN.\n"
+                        "• Registered residents can keep a persistent complaint history linked to their account.\n"
+                        "• Do not share your tracking PIN.\n"
+                        "• Resident accounts never provide access to the Admin Dashboard.",
+                        size=ui(10.5), color=TEXT_MUTED,
+                    ),
+                ], spacing=8, tight=True)),
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(dlg))],
+            )
+            open_dialog(dlg)
+
+        def start_new_conversation(e=None):
+            """Start a fresh visible chat without deleting any saved complaint records."""
+            resident_chat_history[:] = [
+                {
+                    "role": "bot",
+                    "kind": "welcome",
+                    "text": (
+                        "Welcome to the Barangay Decision Support System Resident Feedback Portal. "
+                        "You may submit a complaint, concern, or service inquiry in "
+                        "Bikol, Filipino, or English."
+                    ),
+                },
+                {
+                    "role": "bot",
+                    "kind": "prompt",
+                    "title": "What type of concern would you like to report?",
+                    "subtitle": "Select a category below or directly type your concern in the input field:",
+                },
+            ]
+            current_session_case.update({
+                "code": None,
+                "sector": "—",
+                "sentiment": "—",
+                "language": "—",
+                "confidence": "—",
+                "status": "Ready",
+                "precedent": None,
+                "tracking_pin": None,
+            })
+            # Keep resident_session_credentials intact: New Conversation must never
+            # delete or unlink saved complaints from the current guest/account session.
+            set_active_view("resident")
+            show_toast("New conversation started. Saved complaints were not deleted.")
+
+        # SSS-inspired top masthead and navigation
+        notification_count = sum(
+            len(database.get_case_history(c["id"]))
+            for c in _resident_cases_for_session()
         )
 
-        def bot_bubble(content_control, width=440):
-            return ft.Row([
-                ft.Container(
-                    content=content_control if isinstance(content_control, ft.Control) else ft.Text(str(content_control), size=12.5, color=TEXT_DARK),
-                    bgcolor="#F1F5F9", padding=12, border_radius=10, width=width
+        resident_top_header = ft.Container(
+            bgcolor=HEADER_BG,
+            border=ft.Border.only(bottom=ft.BorderSide(1, BORDER_COLOR)),
+            padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+            content=ft.ResponsiveRow(
+                controls=[
+                    ft.Container(
+                        col={"xs": 12, "sm": 7},
+                        content=ft.Row([
+                            ft.Container(
+                                width=ui(42), height=ui(42),
+                                bgcolor=PRIMARY_BLUE,
+                                border_radius=8,
+                                alignment=ft.Alignment.CENTER,
+                                content=ico("account_balance", size=ui(21), color="white"),
+                            ),
+                            ft.Column([
+                                ft.Text("Barangay Decision Support System", size=ui(17), weight="bold", color=PRIMARY_BLUE_DARK),
+                                ft.Text("Resident Feedback and Case Tracking Portal", size=ui(9.5), color=TEXT_MUTED),
+                            ], spacing=1, expand=True),
+                        ], spacing=10),
+                    ),
+                    ft.Container(
+                        col={"xs": 12, "sm": 5},
+                        content=ft.Row([
+                            ft.IconButton(
+                                icon_size=ui(23),
+                                icon=ft.Icons.LIGHT_MODE_OUTLINED if dark_mode else ft.Icons.DARK_MODE_OUTLINED,
+                                icon_color=PRIMARY_BLUE,
+                                tooltip="Switch to light mode" if dark_mode else "Switch to dark mode",
+                                on_click=lambda e: toggle_portal_theme("resident"),
+                            ),
+                            ft.Container(
+                                border_radius=8, padding=ft.Padding.symmetric(horizontal=6, vertical=4),
+                                on_click=(
+                                    (lambda e: open_profile_dialog("resident"))
+                                    if resident_is_registered()
+                                    else (lambda e: show_guest_account_prompt())
+                                ),
+                                content=ft.Row([
+                                    ft.Column([
+                                        ft.Text(resident_display_name(), size=ui(11), weight="bold", color=TEXT_DARK, text_align=ft.TextAlign.RIGHT),
+                                        ft.Text(resident_email() or "Resident Services", size=ui(8.5), color=TEXT_MUTED, text_align=ft.TextAlign.RIGHT),
+                                    ], spacing=0, horizontal_alignment=ft.CrossAxisAlignment.END),
+                                    _profile_avatar("resident", radius=ui(18), accent=PRIMARY_BLUE_DARK, bg=SOFT_BLUE),
+                                ], spacing=9),
+                            ),
+                        ], spacing=5, alignment=ft.MainAxisAlignment.END),
+                    ),
+                ],
+                spacing=8,
+                run_spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
+
+        def nav_item(icon_name, label, handler, active=False, badge=None):
+            controls = [ico(icon_name, size=ui(16), color=PRIMARY_BLUE if active else TEXT_SECONDARY),
+                        ft.Text(label, size=ui(11.5), weight="bold" if active else "normal", color=PRIMARY_BLUE if active else TEXT_SECONDARY)]
+            if badge is not None:
+                controls.append(
+                    ft.Container(
+                        content=ft.Text(str(badge), size=ui(8.5), color="white", weight="bold"),
+                        bgcolor=PRIMARY_BLUE,
+                        padding=ft.Padding.symmetric(horizontal=5, vertical=1),
+                        border_radius=8,
+                    )
                 )
-            ], alignment=ft.MainAxisAlignment.START)
+            return ft.Container(
+                padding=ft.Padding.symmetric(horizontal=12, vertical=9),
+                bgcolor=SOFT_BLUE if active else HEADER_BG,
+                border_radius=6,
+                content=ft.Row(controls, spacing=6),
+                on_click=handler,
+            )
+
+        resident_nav_bar = ft.Container(
+            bgcolor=HEADER_BG,
+            border=ft.Border.only(bottom=ft.BorderSide(1, BORDER_COLOR)),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=5),
+            content=ft.Row([
+                nav_item("add_comment_outlined", "New Conversation", start_new_conversation, active=True),
+                nav_item("assignment_outlined", "My Complaints", lambda e: show_my_complaints()),
+                nav_item("search", "Track Case", lambda e: show_track_case_dialog()),
+                nav_item("notifications_none", "Notifications", lambda e: show_notifications(), badge=notification_count),
+                nav_item("privacy_tip_outlined", "Privacy", lambda e: show_privacy_dialog()),
+                nav_item(
+                    "person_add_alt_1" if resident_is_guest() else "person_outline",
+                    "Create Account" if resident_is_guest() else "Profile",
+                    (lambda e: go_to_resident_auth("register")) if resident_is_guest() else (lambda e: open_profile_dialog("resident")),
+                ),
+                nav_item("logout", "Exit Guest" if resident_is_guest() else "Sign Out", lambda e: sign_out_resident()),
+            ], spacing=4, scroll=ft.ScrollMode.AUTO),
+        )
+
+        def bot_bubble(content_control, width=600):
+            bubble = ft.Container(
+                col={"xs": 12, "md": 9},
+                content=content_control if isinstance(content_control, ft.Control) else ft.Text(str(content_control), size=ui(12.5), color=TEXT_DARK),
+                bgcolor=SURFACE_ALT, border=ft.Border.all(1, BORDER_COLOR), padding=12, border_radius=8,
+            )
+            return ft.ResponsiveRow([bubble], alignment=ft.MainAxisAlignment.START)
 
         def user_bubble(text, width=400):
-            return ft.Row([
-                ft.Container(
-                    content=ft.Text(text, size=12.5, color="white"),
-                    bgcolor=PRIMARY_BLUE, padding=12, border_radius=10, width=width
-                )
-            ], alignment=ft.MainAxisAlignment.END)
+            bubble = ft.Container(
+                col={"xs": 12, "md": 8},
+                content=ft.Text(text, size=ui(12.5), color="white"),
+                bgcolor=PRIMARY_BLUE, padding=12, border_radius=8,
+            )
+            return ft.ResponsiveRow([bubble], alignment=ft.MainAxisAlignment.END)
 
-        def send_preset_sector(_sector_title, sample_text):
+        def send_preset_sector(sector_title, sample_text):
             input_field.value = sample_text
-            input_field.focus()
             page.update()
 
         chips_row = ft.Row([
-            ft.Button(
-                content="🏥 Health & Sanitation",
-                on_click=lambda e: send_preset_sector("Health & Sanitation", "Paki-schedule po nin fogging ta dakol na an lamok asin dengue sa samong purok.")
+            ft.OutlinedButton(
+                        content=ft.Text("Health & Sanitation", size=ui(14)),
+                on_click=lambda e: send_preset_sector("Health & Sanitation", "Paki-schedule po nin fogging ta dakol na an lamok asin dengue sa samong purok."),
             ),
-            ft.Button(
-                content="🛡️ Public Safety",
-                on_click=lambda e: send_preset_sector("Public Safety", "May nakatambay na naghahamon nin away asin may dalang patalim sa may kanto, delikado an sitwasyon!")
+            ft.OutlinedButton(
+                        content=ft.Text("Public Safety", size=ui(14)),
+                on_click=lambda e: send_preset_sector("Public Safety", "May nakatambay na naghahamon nin away asin may dalang patalim sa may kanto, delikado an sitwasyon!"),
             ),
-            ft.Button(
-                content="🚧 Public Infrastructure",
-                on_click=lambda e: send_preset_sector("Public Infrastructure", "Dae na naililimpyo an estero saamo. Puro basura na, nakakaabot na saamong harong an baho. Pundido man an poste!")
+            ft.OutlinedButton(
+                        content=ft.Text("Public Infrastructure", size=ui(14)),
+                on_click=lambda e: send_preset_sector("Public Infrastructure", "Dae na naililimpyo an estero saamo. Puro basura na, nakakaabot na saamong harong an baho. Pundido man an poste!"),
             ),
-            ft.Button(
-                content="⚖️ Peace & Order",
-                on_click=lambda e: send_preset_sector("Peace & Order", "Gusto ko magpatawag sa Lupon para sa KP Form 7 ta dai nagbabayad nin utang na 20,000 pesos an sakong kataid.")
+            ft.OutlinedButton(
+                        content=ft.Text("Peace & Order", size=ui(14)),
+                on_click=lambda e: send_preset_sector("Peace & Order", "Gusto ko magpatawag sa Lupon para sa KP Form 7 ta dai nagbabayad nin utang na 20,000 pesos an sakong kataid."),
             ),
-            ft.Button(
-                content="📋 Others / General",
-                on_click=lambda e: send_preset_sector("Others / General", "Ano po an mga rekisitos para sa pagkuha nin Barangay Clearance asin Indigency Certificate?")
+            ft.OutlinedButton(
+                        content=ft.Text("Others / General", size=ui(14)),
+                on_click=lambda e: send_preset_sector("Others / General", "Ano po an mga rekisitos para sa pagkuha nin Barangay Clearance asin Indigency Certificate?"),
             ),
-        ], spacing=8, wrap=True)
+        ], spacing=7, wrap=True)
 
         chat_list = ft.Column(
             spacing=12,
@@ -1941,22 +2445,22 @@ def main(page: ft.Page):
                 chat_list.controls.append(bot_bubble(item.get("text", "")))
             elif item.get("kind") == "prompt":
                 chat_list.controls.append(bot_bubble(ft.Column([
-                    ft.Text(item.get("title", ""), size=12.5, color=TEXT_DARK, weight="bold"),
-                    ft.Text(item.get("subtitle", ""), size=11, color=TEXT_MUTED),
-                    ft.Container(height=4),
+                    ft.Text(item.get("title", ""), size=ui(12.5), color=TEXT_DARK, weight="bold"),
+                    ft.Text(item.get("subtitle", ""), size=ui(11), color=TEXT_MUTED),
+                    ft.Container(height=ui(4)),
                     chips_row
                 ], spacing=2), width=460))
             elif item.get("kind") == "greeting_reply":
                 chat_list.controls.append(
                     bot_bubble(
                         ft.Column([
-                            ft.Text("Hello! 👋 Welcome to BRGYSentiSense!", size=12.5, color=TEXT_DARK, weight="bold"),
-                            ft.Text("I am your AI Decision Support Assistant for Barangay Triangulo, Naga City.", size=11.5, color=TEXT_DARK),
-                            ft.Divider(color=BORDER_COLOR, height=8),
-                            ft.Text("You may submit complaints or community concerns regarding:", size=11, color=TEXT_MUTED, weight="bold"),
-                            ft.Text("• 🚧 Infrastructure: Damaged roads, drainage, clogged canals/esteros, streetlights\n• 🚨 Safety & Peace/Order: Excessive noise, disturbances, brawls, public intoxication\n• 🏥 Health & Sanitation: Uncollected garbage, dengue prevention, medical supplies, health center concerns", size=10.5, color=TEXT_MUTED),
-                            ft.Container(height=4),
-                            ft.Text("Please type your concern below or select one of the category chips above for AI triage.", size=11, color=PRIMARY_BLUE, italic=True)
+                            ft.Text("Welcome to Barangay DSS.", size=ui(12.5), color=TEXT_DARK, weight="bold"),
+                            ft.Text("This portal accepts complaints, service concerns, and community feedback for this barangay.", size=ui(11.5), color=TEXT_DARK),
+                            ft.Divider(color=BORDER_COLOR, height=ui(8)),
+                            ft.Text("You may submit complaints or community concerns regarding:", size=ui(11), color=TEXT_MUTED, weight="bold"),
+                            ft.Text("• Infrastructure: Damaged roads, drainage, clogged canals/esteros, streetlights\n• Safety & Peace/Order: Excessive noise, disturbances, brawls, public intoxication\n• Health & Sanitation: Uncollected garbage, dengue prevention, medical supplies, health center concerns", size=ui(10.5), color=TEXT_MUTED),
+                            ft.Container(height=ui(4)),
+                            ft.Text("Please enter your concern below or choose a service category above.", size=ui(11), color=PRIMARY_BLUE, italic=True)
                         ], spacing=3), width=460
                     )
                 )
@@ -1964,58 +2468,87 @@ def main(page: ft.Page):
                 chat_list.controls.append(
                     bot_bubble(
                         ft.Column([
-                            ft.Text("You are very welcome! 🙏", size=12.5, color=TEXT_DARK, weight="bold"),
-                            ft.Text("Barangay Triangulo is always dedicated to serving our community. Please let us know if you have any additional concerns or feedback.", size=11.5, color=TEXT_DARK)
+                            ft.Text("Thank you for using the Resident Feedback Portal.", size=ui(12.5), color=TEXT_DARK, weight="bold"),
+                            ft.Text("The barangay is always dedicated to serving our community. Please let us know if you have any additional concerns or feedback.", size=ui(11.5), color=TEXT_DARK)
                         ], spacing=3), width=440
                     )
                 )
             elif item.get("kind") == "inquiry_reply":
+                payload = {
+                    "title": item.get("title"),
+                    "intro": item.get("intro"),
+                    "details": item.get("details"),
+                    "footer": item.get("footer"),
+                }
+                if not any(payload.values()):
+                    payload = build_inquiry_reply("")
                 chat_list.controls.append(
                     bot_bubble(
-                        ft.Column([
-                            ft.Text("Barangay Services & Inquiries ℹ️", size=12.5, color=TEXT_DARK, weight="bold"),
-                            ft.Divider(color=BORDER_COLOR, height=6),
-                            ft.Text("For Barangay Clearance, Certificate of Indigency, or other official transactions:", size=11, color=TEXT_MUTED, weight="bold"),
-                            ft.Text("• Location: Barangay Hall, Brgy. Triangulo, Naga City\n• Hours: Monday – Friday, 8:00 AM – 5:00 PM\n• Standard Requirements: Valid Government ID, Cedula, and Proof of Residency.", size=10.5, color=TEXT_MUTED),
-                            ft.Container(height=3),
-                            ft.Text("If you would like to file a formal complaint or issue report, please type the details below.", size=11, color=PRIMARY_BLUE, italic=True)
-                        ], spacing=3), width=460
+                        make_inquiry_reply_column(
+                            payload,
+                            text_dark=TEXT_DARK,
+                            text_muted=TEXT_MUTED,
+                            border=BORDER_COLOR,
+                            accent=PRIMARY_BLUE,
+                        ),
+                        width=460,
                     )
                 )
             elif item.get("kind") == "clarification_reply":
                 chat_list.controls.append(
                     bot_bubble(
                         ft.Column([
-                            ft.Text("I understand you have a concern! 🤝 Could you provide more details?", size=12.5, color=TEXT_DARK, weight="bold"),
-                            ft.Text("Please include what happened, where it happened, and how urgent the situation is.", size=11.5, color=TEXT_DARK),
-                            ft.Container(height=3),
-                            ft.Text("You may type in Bikol-Naga, Filipino, English, or mixed languages.", size=10.5, color=TEXT_MUTED, italic=True)
+                            ft.Text("Please provide a few more details about your concern.", size=ui(12.5), color=TEXT_DARK, weight="bold"),
+                            ft.Text("Please include what happened, where it happened, and how urgent the situation is.", size=ui(11.5), color=TEXT_DARK),
+                            ft.Container(height=ui(3)),
+                            ft.Text("You may type in Bikol-Naga, Filipino, English, or mixed languages.", size=ui(10.5), color=TEXT_MUTED, italic=True)
                         ], spacing=3), width=460
                     )
                 )
             elif item.get("kind") == "analysis":
                 c_data = item.get("data", {})
                 code = item.get("case_code", "")
+                tracking_pin = item.get("tracking_pin")
+                inquiry = item.get("inquiry")
                 sent_col = "#DC2626" if c_data.get("sentiment") == "Negative" else ("#10B981" if c_data.get("sentiment") == "Positive" else TEXT_MUTED)
+                prio = c_data.get("priority") or "Low"
+                if inquiry:
+                    header = make_inquiry_reply_column(
+                        {**inquiry, "footer": "Logged below for barangay review with sector, priority, and RAGAS validation."},
+                        text_dark=TEXT_DARK,
+                        text_muted=TEXT_MUTED,
+                        border=BORDER_COLOR,
+                        accent=PRIMARY_BLUE,
+                    )
+                else:
+                    header = ft.Text(
+                        item.get("reply") or "Your complaint has been received and classified for barangay review.",
+                        size=ui(12.5), color=TEXT_DARK, weight="bold",
+                    )
                 chat_list.controls.append(
                     bot_bubble(
                         ft.Column([
-                            ft.Text("Thank you for your complaint! Our AI has analyzed your message 🎯", size=12.5, color=TEXT_DARK, weight="bold"),
-                            ft.Divider(color=BORDER_COLOR, height=8),
+                            header,
+                            ft.Divider(color=BORDER_COLOR, height=ui(8)),
                             ft.Row([
-                                ft.Text(f"• Sector: {c_data.get('sector', 'General')}", size=11.5, color=PRIMARY_BLUE, weight="bold"),
-                                ft.Text(f"• Sentiment: {c_data.get('sentiment', 'Neutral')} ({c_data.get('confidence', '92%')})", size=11.5, color=sent_col, weight="bold")
-                            ], spacing=10),
-                            ft.Text(f"• Detected Language: {c_data.get('language', 'Bikol-Naga')}", size=11, color=TEXT_MUTED),
-                            make_action_plan_ui(c_data.get("action_plan")),
-                            ft.Text(f"This issue has been logged under Case {code} and escalated to the Barangay Admin Triage Queue.", size=11, color=TEXT_DARK, italic=True),
-                            ft.Container(height=4),
+                                ft.Text(f"• Sector: {c_data.get('sector', 'General')}", size=ui(11.5), color=PRIMARY_BLUE, weight="bold"),
+                                ft.Text(f"• Sentiment: {c_data.get('sentiment', 'Neutral')} ({c_data.get('confidence', '92%')})", size=ui(11.5), color=sent_col, weight="bold"),
+                                ft.Text(f"• Priority: {prio}", size=ui(11.5), color="#DC2626" if prio in ("Urgent", "High") else PRIMARY_BLUE, weight="bold"),
+                            ], spacing=10, wrap=True),
+                            ft.Text(f"• Detected Language: {c_data.get('language', 'Bikol-Naga')}", size=ui(11), color=TEXT_MUTED),
+                            make_action_plan_ui(c_data.get("action_plan"), c_data.get("triplet"), code),
+                            ft.Text(f"This issue has been logged under Case {code} and escalated to the Barangay Admin Triage Queue.", size=ui(11), color=TEXT_DARK, italic=True),
+                            ft.Text(
+                                f"Tracking PIN: {tracking_pin}" if tracking_pin else "Use Track Case with your saved tracking PIN.",
+                                size=ui(10.5), weight="bold", color="#047857"
+                            ),
+                            ft.Container(height=ui(4)),
                             ft.OutlinedButton(
                                 content=ft.Row([
-                                    ico("star_rate", size=14, color="#D97706"),
-                                    ft.Text("Rate AI Accuracy (Intervenor Rubric)", size=11, color=PRIMARY_BLUE, weight="bold")
+                                    ico("star_rate", size=ui(14), color="#D97706"),
+                                    ft.Text("Give Feedback", size=ui(11), color=PRIMARY_BLUE, weight="bold")
                                 ], spacing=4),
-                                on_click=lambda e, c=code: open_intervenor_rating_dialog(c)
+                                on_click=lambda e, c=code: open_intervenor_rating_dialog(c, resident_feedback=True)
                             )
                         ], spacing=4), width=460
                     )
@@ -2023,23 +2556,23 @@ def main(page: ft.Page):
 
         input_field = ft.TextField(
             hint_text="Write your complaint here in Bikol-Naga, Filipino, or English...",
-            expand=True,
             border_radius=8,
             on_submit=lambda e: handle_user_send(e),
+            col={"xs": 12, "sm": 10},
         )
 
         has_case = bool(current_session_case["code"])
         case_chip_text = ft.Text(
             f"Case {current_session_case['code']}" if has_case else "No Active Case",
-            size=11, color=PRIMARY_BLUE if has_case else TEXT_MUTED, weight="bold"
+            size=ui(11), color=PRIMARY_BLUE if has_case else TEXT_MUTED, weight="bold"
         )
         ov_id = ft.Text(
             current_session_case["code"] or "—",
-            size=11, weight="bold", color=TEXT_DARK if has_case else TEXT_MUTED
+            size=ui(11), weight="bold", color=TEXT_DARK if has_case else TEXT_MUTED
         )
         ov_status = ft.Text(
-            f"⏳ {current_session_case['status']}" if has_case else "Ready",
-            size=10, color="#D97706" if has_case else "#10B981", weight="bold"
+            f"{current_session_case['status']}" if has_case else "Ready",
+            size=ui(10), color="#D97706" if has_case else "#10B981", weight="bold"
         )
         ov_status_container = ft.Container(
             content=ov_status,
@@ -2048,42 +2581,47 @@ def main(page: ft.Page):
         )
         ov_sector = ft.Text(
             current_session_case["sector"],
-            size=10, color=PRIMARY_BLUE if has_case else TEXT_MUTED, weight="bold"
+            size=ui(10), color=PRIMARY_BLUE if has_case else TEXT_MUTED, weight="bold"
         )
         ov_sector_container = ft.Container(
             content=ov_sector,
-            bgcolor=CHIP_BG if has_case else "#F1F5F9",
+            bgcolor=CHIP_BG if has_case else NEUTRAL_BG,
             padding=ft.Padding.only(left=6, right=6, top=2, bottom=2), border_radius=4
         )
         ov_sentiment = ft.Text(
-            current_session_case["sentiment"], size=10,
+            current_session_case["sentiment"], size=ui(10),
             color=("#DC2626" if current_session_case["sentiment"] == "Negative" else "#10B981") if has_case else TEXT_MUTED,
             weight="bold"
         )
         ov_sentiment_container = ft.Container(
             content=ov_sentiment,
-            bgcolor=("#FEE2E2" if current_session_case["sentiment"] == "Negative" else "#ECFDF5") if has_case else "#F1F5F9",
+            bgcolor=(DANGER_BG if current_session_case["sentiment"] == "Negative" else SUCCESS_BG) if has_case else NEUTRAL_BG,
             padding=ft.Padding.only(left=6, right=6, top=2, bottom=2), border_radius=4
         )
         ov_lang = ft.Text(
             current_session_case["language"],
-            size=11, weight="bold", color=TEXT_DARK if has_case else TEXT_MUTED
+            size=ui(11), weight="bold", color=TEXT_DARK if has_case else TEXT_MUTED
         )
         ov_conf = ft.Text(
             current_session_case["confidence"],
-            size=11, weight="bold", color=TEXT_DARK if has_case else TEXT_MUTED
+            size=ui(11), weight="bold", color=TEXT_DARK if has_case else TEXT_MUTED
+        )
+        ov_tracking_pin = ft.Text(
+            current_session_case.get("tracking_pin") or "—",
+            size=ui(13), weight="bold",
+            color=PRIMARY_BLUE_DARK if current_session_case.get("tracking_pin") else TEXT_MUTED,
         )
 
         recent_cases_column = ft.Column(spacing=6)
 
         def refresh_recent_cases():
             recent_cases_column.controls.clear()
-            recent_list = fetch_all_complaints()[:4]
+            recent_list = _resident_cases_for_session()[:4]
             if not recent_list:
                 recent_cases_column.controls.append(
                     ft.Container(
                         padding=12,
-                        content=ft.Text("No recent complaints recorded yet.", size=10, color=TEXT_MUTED, italic=True)
+                        content=ft.Text("No tracked cases in this session yet.", size=ui(10), color=TEXT_MUTED, italic=True)
                     )
                 )
             else:
@@ -2092,34 +2630,34 @@ def main(page: ft.Page):
                     prio_color = "#DC2626" if rc["priority"] == "Urgent" else ("#F59E0B" if rc["priority"] == "High" else "#3B82F6")
                     recent_cases_column.controls.append(
                         ft.Container(
-                            padding=8, bgcolor="#F8FAFC", border=make_border(BORDER_COLOR), border_radius=6,
+                            padding=8, bgcolor=SURFACE_ALT, border=make_border(BORDER_COLOR), border_radius=6,
                             content=ft.Column([
                                 ft.Row([
-                                    ft.Text(rc["case_code"], size=10, weight="bold", color=TEXT_DARK),
-                                    ft.Text(rc["priority"], size=9, weight="bold", color=prio_color)
+                                    ft.Text(rc["case_code"], size=ui(10), weight="bold", color=TEXT_DARK),
+                                    ft.Text(rc["priority"], size=ui(9), weight="bold", color=prio_color)
                                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                                ft.Text(snippet, size=9, color=TEXT_DARK, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                                ft.Text(f"{rc['sector']} · {rc['sentiment']} · {rc['status']}", size=8, color=TEXT_MUTED)
+                                ft.Text(snippet, size=ui(9), color=TEXT_DARK, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                ft.Text(f"{rc['sector']} · {rc['sentiment']} · {rc['status']}", size=ui(8), color=TEXT_MUTED)
                             ], spacing=2)
                         )
                     )
 
         refresh_recent_cases()
 
-        def handle_escalate(_e):
+        def handle_escalate(e):
             if not current_session_case["code"]:
                 show_toast("No active report to escalate. Please submit your concern first.")
             else:
-                update_complaint_status(current_session_case["code"], "Escalated", "Resident Escalation")
-                show_toast(f"🚨 Case {current_session_case['code']} escalated to Barangay Captain.")
+                update_complaint_status(current_session_case["code"], "Escalated", "Resident", "Resident requested escalation")
+                show_toast(f"Case {current_session_case['code']} escalated to Barangay Captain.")
                 current_session_case["status"] = "Escalated"
-                ov_status.value = "🚨 Escalated"
+                ov_status.value = "Escalated"
                 ov_status.color = "#DC2626"
                 ov_status_container.bgcolor = "#FEE2E2"
                 refresh_recent_cases()
                 page.update()
 
-        def handle_user_send(_e):
+        def handle_user_send(e):
             val = (input_field.value or "").strip()
             if not val:
                 return
@@ -2137,13 +2675,13 @@ def main(page: ft.Page):
                 chat_list.controls.append(
                     bot_bubble(
                         ft.Column([
-                            ft.Text("Hello! 👋 Welcome to BRGYSentiSense!", size=12.5, color=TEXT_DARK, weight="bold"),
-                            ft.Text("I am your AI Decision Support Assistant for Barangay Triangulo, Naga City.", size=11.5, color=TEXT_DARK),
-                            ft.Divider(color=BORDER_COLOR, height=8),
-                            ft.Text("You may submit complaints or community concerns regarding:", size=11, color=TEXT_MUTED, weight="bold"),
-                            ft.Text("• 🚧 Infrastructure: Damaged roads, drainage, clogged canals/esteros, streetlights\n• 🚨 Safety & Peace/Order: Excessive noise, disturbances, brawls, public intoxication\n• 🏥 Health & Sanitation: Uncollected garbage, dengue prevention, medical supplies, health center concerns", size=10.5, color=TEXT_MUTED),
-                            ft.Container(height=4),
-                            ft.Text("Please type your concern below or select one of the category chips above for AI triage.", size=11, color=PRIMARY_BLUE, italic=True)
+                            ft.Text("Welcome to Barangay DSS.", size=ui(12.5), color=TEXT_DARK, weight="bold"),
+                            ft.Text("This portal accepts complaints, service concerns, and community feedback for this barangay.", size=ui(11.5), color=TEXT_DARK),
+                            ft.Divider(color=BORDER_COLOR, height=ui(8)),
+                            ft.Text("You may submit complaints or community concerns regarding:", size=ui(11), color=TEXT_MUTED, weight="bold"),
+                            ft.Text("• Infrastructure: Damaged roads, drainage, clogged canals/esteros, streetlights\n• Safety & Peace/Order: Excessive noise, disturbances, brawls, public intoxication\n• Health & Sanitation: Uncollected garbage, dengue prevention, medical supplies, health center concerns", size=ui(10.5), color=TEXT_MUTED),
+                            ft.Container(height=ui(4)),
+                            ft.Text("Please enter your concern below or choose a service category above.", size=ui(11), color=PRIMARY_BLUE, italic=True)
                         ], spacing=3), width=460
                     )
                 )
@@ -2156,8 +2694,8 @@ def main(page: ft.Page):
                 chat_list.controls.append(
                     bot_bubble(
                         ft.Column([
-                            ft.Text("You are very welcome! 🙏", size=12.5, color=TEXT_DARK, weight="bold"),
-                            ft.Text("Barangay Triangulo is always dedicated to serving our community. Please let us know if you have any additional concerns or feedback.", size=11.5, color=TEXT_DARK)
+                            ft.Text("Thank you for using the Resident Feedback Portal.", size=ui(12.5), color=TEXT_DARK, weight="bold"),
+                            ft.Text("The barangay is always dedicated to serving our community. Please let us know if you have any additional concerns or feedback.", size=ui(11.5), color=TEXT_DARK)
                         ], spacing=3), width=440
                     )
                 )
@@ -2165,38 +2703,24 @@ def main(page: ft.Page):
                 page.update()
                 return
 
-            elif intent == "inquiry":
-                resident_chat_history.append({"role": "bot", "kind": "inquiry_reply"})
-                chat_list.controls.append(
-                    bot_bubble(
-                        ft.Column([
-                            ft.Text("Barangay Services & Inquiries ℹ️", size=12.5, color=TEXT_DARK, weight="bold"),
-                            ft.Divider(color=BORDER_COLOR, height=6),
-                            ft.Text("For Barangay Clearance, Certificate of Indigency, or other official transactions:", size=11, color=TEXT_MUTED, weight="bold"),
-                            ft.Text("• Location: Barangay Hall, Brgy. Triangulo, Naga City\n• Hours: Monday – Friday, 8:00 AM – 5:00 PM\n• Standard Requirements: Valid Government ID, Cedula, and Proof of Residency.", size=10.5, color=TEXT_MUTED),
-                            ft.Container(height=3),
-                            ft.Text("If you would like to file a formal complaint or issue report, please type the details below.", size=11, color=PRIMARY_BLUE, italic=True)
-                        ], spacing=3), width=460
-                    )
-                )
-                input_field.value = ""
-                page.update()
-                return
+            inquiry_payload = None
+            if intent == "inquiry":
+                inquiry_payload = build_inquiry_reply(val)
 
             elif intent == "clarification":
                 resident_chat_history.append({"role": "bot", "kind": "clarification_reply"})
                 chat_list.controls.append(
                     bot_bubble(
                         ft.Column([
-                            ft.Text("I understand you have a concern! 🤝 Could you provide more details?", size=12.5, color=TEXT_DARK, weight="bold"),
-                            ft.Text("To accurately analyze and route your complaint, please include specific details such as:", size=11.5, color=TEXT_DARK),
-                            ft.Container(height=3),
-                            ft.Text("• What happened? (e.g., broken streetlight, clogged canal, noise disturbance, unpaid debt dispute)\n• Where did it happen? (e.g., Zone 4, near the chapel, along the main road)\n• How urgent is the situation?", size=11, color=TEXT_MUTED),
-                            ft.Divider(color=BORDER_COLOR, height=8),
-                            ft.Text("Examples you can type:", size=10.5, color=TEXT_MUTED, weight="bold"),
-                            ft.Text("• \"Pundido na an poste sa Zone 4, napakadilim na sa gabi.\"\n• \"Barado na an kanal sa may kanto, baho na an tubig.\"\n• \"Gusto ko magpatawag sa Lupon, dai nagbabayad nin utang.\"\n• \"May dengue outbreak sa purok namin, kailangan fogging.\"\n• \"Delikado, may lasing na may patalim sa kalsada.\"", size=10.5, color=PRIMARY_BLUE, italic=True),
-                            ft.Container(height=3),
-                            ft.Text("You may type in Bikol-Naga, Filipino, English, or mixed languages.", size=10.5, color=TEXT_MUTED, italic=True)
+                            ft.Text("Please provide a few more details about your concern.", size=ui(12.5), color=TEXT_DARK, weight="bold"),
+                            ft.Text("To accurately analyze and route your complaint, please include specific details such as:", size=ui(11.5), color=TEXT_DARK),
+                            ft.Container(height=ui(3)),
+                            ft.Text("• What happened? (e.g., broken streetlight, clogged canal, noise disturbance, unpaid debt dispute)\n• Where did it happen? (e.g., Zone 4, near the chapel, along the main road)\n• How urgent is the situation?", size=ui(11), color=TEXT_MUTED),
+                            ft.Divider(color=BORDER_COLOR, height=ui(8)),
+                            ft.Text("Examples you can type:", size=ui(10.5), color=TEXT_MUTED, weight="bold"),
+                            ft.Text("• \"Pundido na an poste sa Zone 4, napakadilim na sa gabi.\"\n• \"Barado na an kanal sa may kanto, baho na an tubig.\"\n• \"Gusto ko magpatawag sa Lupon, dai nagbabayad nin utang.\"\n• \"May dengue outbreak sa purok namin, kailangan fogging.\"\n• \"Delikado, may lasing na may patalim sa kalsada.\"", size=ui(10.5), color=PRIMARY_BLUE, italic=True),
+                            ft.Container(height=ui(3)),
+                            ft.Text("You may type in Bikol-Naga, Filipino, English, or mixed languages.", size=ui(10.5), color=TEXT_MUTED, italic=True)
                         ], spacing=3), width=460
                     )
                 )
@@ -2206,11 +2730,19 @@ def main(page: ft.Page):
 
             # 3. Dynamic classification and database insertion
             classified = classify_complaint(val)
-            code = insert_complaint(
-                val,
-                "Resident User",
-                classification=classified
+            active_resident = resident_user.get("user") or {}
+            submitter_name = (
+                active_resident.get("display_name")
+                or active_resident.get("email")
+                or ("Guest Resident" if resident_is_guest() else "Resident User")
             )
+            code, tracking_pin = insert_complaint(
+                val,
+                submitter_name,
+                classification=classified,
+                resident_user_id=active_resident.get("id"),
+            )
+            resident_session_credentials[code] = tracking_pin
 
             # 3. Update session case state
             current_session_case["code"] = code
@@ -2220,34 +2752,132 @@ def main(page: ft.Page):
             current_session_case["confidence"] = classified["confidence"]
             current_session_case["status"] = "Pending"
             current_session_case["precedent"] = classified["precedent"]
+            current_session_case["tracking_pin"] = tracking_pin
+
+            def generate_conversational_response(user_text: str, triage: dict) -> str:
+                sec = triage["sector"]
+                sent = triage["sentiment"]
+                prio = triage["priority"]
+                plan = triage.get("action_plan", {})
+                ord_name = plan.get("ordinance", "Barangay Governance Protocol")
+                t_low = user_text.lower()
+
+                if prio == "Urgent":
+                    return f"Emergency Alert / Immediate Response: Your report has been officially categorized as URGENT. On-duty Barangay Tanod and BPAT patrol units have been alerted for immediate scene response within 15 minutes pursuant to {ord_name}."
+
+                if sec == "Health & Sanitation":
+                    if any(w in t_low for w in ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "patay", "bangkay"]):
+                        return f"Public Health & Animal Sanitation: Your report regarding a dead animal or rabies hazard has been recorded. The Barangay Sanitation Committee and City Veterinary Office have been dispatched for sanitary containment, chlorinated lime disinfection, and deep burial pursuant to {ord_name}."
+                    elif any(w in t_low for w in ["dengue", "lamok", "fogging", "misting"]):
+                        return f"Dengue & Vector-Borne Disease Control: Your report regarding mosquito breeding grounds and dengue risk has been recorded. It has been referred to Barangay Health Workers (BHW) for Aksyon 4S search-and-destroy inspection and targeted misting pursuant to {ord_name}."
+                    else:
+                        return f"Public Health & Sanitation: Your public health report has been recorded and referred to the Barangay Health Station and City Health Office for immediate sanitary inspection pursuant to {ord_name}."
+
+                elif sec == "Public Infrastructure":
+                    if any(w in t_low for w in ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "kuryente"]):
+                        return f"Public Infrastructure / Streetlight Restoration: Your report regarding a damaged streetlight or electrical fixture has been recorded. It has been endorsed to the Barangay Committee on Infrastructure and CASURECO II for joint technical inspection and fixture replacement pursuant to {ord_name}."
+                    elif any(w in t_low for w in ["kanal", "estero", "barado", "basura", "drainage", "declog"]):
+                        return f"Drainage & Waste Management: Your report regarding blocked drainage or solid waste accumulation has been recorded. It has been scheduled with the Barangay Clean-up Crew and CENRO/SWMO for desilting and declogging pursuant to {ord_name}."
+                    else:
+                        return f"Public Infrastructure: Your report regarding damaged public road or bridge facilities has been recorded and endorsed to the City Engineering Office and Barangay Works Committee for inspection and structural repair pursuant to {ord_name}."
+
+                elif sec == "Peace & Order":
+                    if any(w in t_low for w in ["videoke", "karaoke", "ingay", "ribok", "karibokan", "curfew", "patugtog", "inuman"]):
+                        return f"Peace & Order / Anti-Noise Enforcement: Your complaint regarding excessive videoke or noise disturbance has been recorded. The on-duty BPAT Tanod patrol has been deployed to enforce Naga City Quiet Hours (10:00 PM – 6:00 AM) and issue an official verbal citation pursuant to {ord_name}."
+                    else:
+                        return f"Peace & Order / Lupon Tagapamayapa: Your dispute report has been recorded in the Lupon Docket. The system has auto-generated KP Form No. 7 (Complainant's Grievance) for formal conciliation and summons issuance before the Lupon Tagapamayapa pursuant to {ord_name}."
+
+                elif sec == "Public Safety":
+                    if any(w in t_low for w in ["nakaparada", "naka-parada", "parking", "balingasagon", "naglalakad", "daanan", "sadiit"]):
+                        return (
+                            "Public Safety / Illegal Parking & Pedestrian Hazard: Your report regarding "
+                            "obstructive parking and a narrowed walkway has been recorded. On-duty BPAT / "
+                            f"Tanod units will inspect the corridor, clear blocking vehicles, and restore a "
+                            f"safe pedestrian path pursuant to {ord_name}."
+                        )
+                    if any(w in t_low for w in ["kaskas", "eskwelahan", "eskwela", "estudyante", "paaralan", "tricycle", "nagmomotor", "tanod"]):
+                        return (
+                            "Public Safety / School-Zone Traffic Control: Your report regarding reckless "
+                            "driving and the lack of Tanod assistance near the school has been recorded. "
+                            "BPAT / Tanod deployment for dismissal-hour traffic control and student crossing "
+                            f"assistance has been requested pursuant to {ord_name}."
+                        )
+                    return f"Public Safety & Community Security: Your report regarding this community safety hazard has been recorded. The Barangay Peacekeeping Action Team (BPAT) and Tanod patrol have been mobilized for scene verification and incident recording pursuant to {ord_name}."
+
+                else:
+                    if sent == "Positive":
+                        return "Civic Feedback: Thank you for your positive feedback and cooperation with our barangay administration! We remain dedicated to prompt, transparent public service."
+                    return f"Administrative Services: Your inquiry or transaction request has been recorded at the Barangay Secretary Front Desk pursuant to {ord_name}."
 
             conversational_reply = generate_conversational_response(val, classified)
 
             # 4. Add dynamic bot analysis reply
             sent_col = "#DC2626" if classified["sentiment"] == "Negative" else ("#10B981" if classified["sentiment"] == "Positive" else TEXT_MUTED)
-            bot_analysis_item = {"role": "bot", "kind": "analysis", "data": classified, "case_code": code}
+            bot_analysis_item = {
+                "role": "bot", "kind": "analysis", "data": classified,
+                "case_code": code, "tracking_pin": tracking_pin,
+                "inquiry": inquiry_payload,
+                "reply": conversational_reply,
+            }
             resident_chat_history.append(bot_analysis_item)
+
+            if inquiry_payload:
+                header_controls = [
+                    make_inquiry_reply_column(
+                        {**inquiry_payload, "footer": "Logged below for barangay review with sector, priority, and RAGAS validation."},
+                        text_dark=TEXT_DARK,
+                        text_muted=TEXT_MUTED,
+                        border=BORDER_COLOR,
+                        accent=PRIMARY_BLUE,
+                    )
+                ]
+            else:
+                header_controls = [
+                    ft.Text(conversational_reply, size=ui(12), color=TEXT_DARK, weight="bold"),
+                ]
 
             chat_list.controls.append(
                 bot_bubble(
                     ft.Column([
-                        ft.Text(conversational_reply, size=12, color=TEXT_DARK, weight="bold"),
-                        ft.Divider(color=BORDER_COLOR, height=8),
+                        *header_controls,
+                        ft.Divider(color=BORDER_COLOR, height=ui(8)),
                         ft.Row([
-                            ft.Text(f"• Sector: {classified['sector']}", size=11, color=PRIMARY_BLUE, weight="bold"),
-                            ft.Text(f"• Sentiment: {classified['sentiment']} ({classified['confidence']})", size=11, color=sent_col, weight="bold"),
-                            ft.Text(f"• Priority: {classified['priority']}", size=11, color="#DC2626" if classified['priority'] in ("Urgent", "High") else PRIMARY_BLUE, weight="bold")
+                            ft.Text(f"• Sector: {classified['sector']}", size=ui(11), color=PRIMARY_BLUE, weight="bold"),
+                            ft.Text(f"• Sentiment: {classified['sentiment']} ({classified['confidence']})", size=ui(11), color=sent_col, weight="bold"),
+                            ft.Text(f"• Priority: {classified['priority']}", size=ui(11), color="#DC2626" if classified['priority'] in ("Urgent", "High") else PRIMARY_BLUE, weight="bold")
                         ], spacing=8, wrap=True),
-                        ft.Text(f"• Detected Language: {classified['language']}", size=10.5, color=TEXT_MUTED),
-                        make_action_plan_ui(classified.get("action_plan")),
-                        ft.Text(f"Official report logged under Case {code} and dispatched to the Barangay Admin Triage Queue.", size=10.5, color=TEXT_MUTED, italic=True),
-                        ft.Container(height=4),
+                        ft.Text(f"• Detected Language: {classified['language']}", size=ui(10.5), color=TEXT_MUTED),
+                        make_action_plan_ui(classified.get("action_plan"), classified.get("triplet"), code),
+                        ft.Text(f"Official report logged under Case {code} and dispatched to the Barangay Admin Triage Queue.", size=ui(10.5), color=TEXT_MUTED, italic=True),
+                        ft.Container(
+                            bgcolor="#ECFDF5", border=ft.Border.all(1, "#A7F3D0"), border_radius=6, padding=8,
+                            content=ft.Column([
+                                ft.Text("PRIVATE TRACKING CREDENTIALS", size=ui(9), weight="bold", color="#047857"),
+                                ft.Text(f"Case ID: {code}", size=ui(10.5), weight="bold", color=TEXT_DARK),
+                                ft.Text(f"Tracking PIN: {tracking_pin}", size=ui(12), weight="bold", color="#047857"),
+                                ft.Text("Save this PIN. It is required to track the case after the app is restarted.", size=ui(9), color=TEXT_MUTED),
+                            ], spacing=2),
+                        ),
+                        *([
+                            ft.Container(
+                                bgcolor=SOFT_BLUE,
+                                border=ft.Border.all(1, BORDER_COLOR),
+                                border_radius=6,
+                                padding=8,
+                                content=ft.Column([
+                                    ft.Text("Want automatic complaint history?", size=ui(9.5), weight="bold", color=PRIMARY_BLUE_DARK),
+                                    ft.Text("Creating an account is optional. Your guest complaint remains valid even if you skip registration.", size=ui(9), color=TEXT_MUTED),
+                                    ft.TextButton(content=ft.Text("Create an account", size=ui(13.5)), on_click=lambda e: go_to_resident_auth("register")),
+                                ], spacing=2),
+                            )
+                        ] if resident_is_guest() else []),
+                        ft.Container(height=ui(4)),
                         ft.OutlinedButton(
                             content=ft.Row([
-                                ico("star_rate", size=14, color="#D97706"),
-                                ft.Text("Rate AI Accuracy (Intervenor Rubric)", size=11, color=PRIMARY_BLUE, weight="bold")
+                                ico("star_rate", size=ui(14), color="#D97706"),
+                                ft.Text("Give Feedback", size=ui(11), color=PRIMARY_BLUE, weight="bold")
                             ], spacing=4),
-                            on_click=lambda e, c=code: open_intervenor_rating_dialog(c)
+                            on_click=lambda e, c=code: open_intervenor_rating_dialog(c, resident_feedback=True)
                         )
                     ], spacing=4), width=460
                 )
@@ -2258,7 +2888,7 @@ def main(page: ft.Page):
             case_chip_text.color = PRIMARY_BLUE
             ov_id.value = code
             ov_id.color = TEXT_DARK
-            ov_status.value = "⏳ Pending"
+            ov_status.value = "Pending"
             ov_status.color = "#D97706"
             ov_status_container.bgcolor = "#FEF3C7"
             ov_sector.value = classified["sector"]
@@ -2266,170 +2896,416 @@ def main(page: ft.Page):
             ov_sector_container.bgcolor = CHIP_BG
             ov_sentiment.value = classified["sentiment"]
             ov_sentiment.color = sent_col
-            ov_sentiment_container.bgcolor = "#FEE2E2" if classified["sentiment"] == "Negative" else ("#ECFDF5" if classified["sentiment"] == "Positive" else "#F1F5F9")
+            ov_sentiment_container.bgcolor = DANGER_BG if classified["sentiment"] == "Negative" else (SUCCESS_BG if classified["sentiment"] == "Positive" else NEUTRAL_BG)
             ov_lang.value = classified["language"]
             ov_lang.color = TEXT_DARK
             ov_conf.value = classified["confidence"]
             ov_conf.color = TEXT_DARK
+            ov_tracking_pin.value = tracking_pin
+            ov_tracking_pin.color = PRIMARY_BLUE_DARK
 
             input_field.value = ""
             refresh_recent_cases()
             page.update()
 
         send_button = ft.Button(
-            content=ft.Row([ft.Text("Send", color="white"), ico("send", size=14, color="white")], spacing=4),
+            content=ft.Row([ft.Text("Send", color="white"), ico("send", size=ui(14), color="white")], spacing=4),
             bgcolor=PRIMARY_BLUE, on_click=handle_user_send
         )
 
         center_chat_panel = ft.Container(
-            expand=True, padding=15, bgcolor="#F8FAFC",
+            col={"xs": 12, "lg": 9},
+            bgcolor=PAGE_BG,
+            padding=12,
             content=ft.Column([
+                # Welcome banner inspired by government member-service portals.
                 ft.Container(
-                    padding=10, border=make_border(BORDER_COLOR), border_radius=8, bgcolor=CARD_BG,
+                    bgcolor=CARD_BG,
+                    border=ft.Border.all(1, BORDER_COLOR),
+                    border_radius=10,
+                    padding=18,
                     content=ft.Row([
-                        ico("smart_toy", size=24, color=PRIMARY_BLUE),
                         ft.Column([
-                            ft.Text("BRGYSentiSense Assistant", size=14, weight="bold", color=TEXT_DARK),
-                            ft.Row([
-                                ft.Container(width=7, height=7, bgcolor="#10B981", border_radius=4),
-                                ft.Text("Online: Barangay DSS", size=10, color="#10B981", weight="bold")
-                            ], spacing=4)
-                        ], spacing=0, expand=True),
+                            ft.Text("Magandang araw!", size=ui(23), weight="w500", color=PRIMARY_BLUE_DARK),
+                            ft.Text(
+                                "Submit a barangay complaint, community concern, or service inquiry. "
+                                "Your report will receive a private Case ID and tracking PIN.",
+                                size=ui(11.5), color=TEXT_MUTED,
+                            ),
+                        ], spacing=5, expand=True),
                         ft.Container(
-                            content=case_chip_text,
-                            bgcolor="#F1F5F9", padding=ft.Padding.only(left=8, right=8, top=4, bottom=4), border_radius=6
+                            width=ui(54), height=ui(54),
+                            bgcolor=SOFT_BLUE, border_radius=10,
+                            alignment=ft.Alignment.CENTER,
+                            content=ico("record_voice_over_outlined", size=ui(28), color=PRIMARY_BLUE),
                         ),
-                        ft.Button(
-                            content="⚠️ Escalate",
-                            bgcolor="#2563EB", color="white",
-                            on_click=handle_escalate
-                        )
-                    ], spacing=10)
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 ),
-                ft.Container(height=8),
-                chat_list,
-                ft.Container(height=8),
-                ft.Row([
-                    ico("mic", size=20, color=TEXT_MUTED),
-                    input_field,
-                    send_button
-                ], spacing=8)
-            ], expand=True, spacing=0)
+                ft.Container(height=ui(10)),
+                ft.Container(
+                    bgcolor=CARD_BG,
+                    border=ft.Border.all(1, BORDER_COLOR),
+                    border_radius=10,
+                    padding=14,
+                    content=ft.Row([
+                        ft.Column([
+                            ft.Text(f"Welcome, {resident_display_name()}", size=ui(14), weight="bold", color=TEXT_DARK),
+                            ft.Text(
+                                "Your complaints and status history are saved to this resident account."
+                                if resident_is_registered()
+                                else "You are using Guest Access. Registration is optional; keep your Case ID and private PIN for future tracking.",
+                                size=ui(9.5), color=TEXT_MUTED,
+                            ),
+                        ], spacing=2, expand=True),
+                        ft.Row([
+                            ft.Container(
+                                content=ft.Column([
+                                    ft.Text(
+                                        str(database.get_resident_dashboard_stats(resident_user["user"]["id"])["active"])
+                                        if resident_is_registered()
+                                        else str(sum(1 for c in _resident_cases_for_session() if c.get("status") != "Resolved")),
+                                        size=ui(15), weight="bold", color=PRIMARY_BLUE,
+                                    ),
+                                    ft.Text("Active", size=ui(8.5), color=TEXT_MUTED),
+                                ], spacing=0, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                                bgcolor=SOFT_BLUE, padding=8, border_radius=7,
+                            ),
+                            ft.Container(
+                                content=ft.Column([
+                                    ft.Text(
+                                        str(database.get_resident_dashboard_stats(resident_user["user"]["id"])["resolved"])
+                                        if resident_is_registered()
+                                        else str(sum(1 for c in _resident_cases_for_session() if c.get("status") == "Resolved")),
+                                        size=ui(15), weight="bold", color=PRIMARY_BLUE,
+                                    ),
+                                    ft.Text("Resolved", size=ui(8.5), color=TEXT_MUTED),
+                                ], spacing=0, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                                bgcolor=SOFT_BLUE, padding=8, border_radius=7,
+                            ),
+                        ], spacing=6),
+                    ]),
+                ),
+                ft.Container(height=ui(10)),
+                ft.Container(
+                    expand=True,
+                    bgcolor=CARD_BG,
+                    border=ft.Border.all(1, BORDER_COLOR),
+                    border_radius=10,
+                    padding=26,
+                    content=ft.Column([
+                        ft.Row([
+                            ft.Column([
+                                ft.Text("Submit a Complaint", size=ui(15), weight="bold", color=TEXT_DARK),
+                                ft.Text("Describe the concern in Bikol-Naga, Filipino, English, or mixed language.", size=ui(10), color=TEXT_MUTED),
+                            ], spacing=1, expand=True),
+                            ft.Container(
+                                content=case_chip_text,
+                                bgcolor=CHIP_BG,
+                                border=ft.Border.all(1, BORDER_COLOR),
+                                padding=ft.Padding.symmetric(horizontal=9, vertical=5),
+                                border_radius=6,
+                            ),
+                        ]),
+                        ft.Divider(color=BORDER_COLOR, height=ui(14)),
+                        chat_list,
+                        ft.Divider(color=BORDER_COLOR, height=ui(12)),
+                        ft.ResponsiveRow([
+                            input_field,
+                            ft.Button(
+                        content=ft.Text("Submit", size=ui(14.5)),
+                                bgcolor=PRIMARY_BLUE,
+                                color="white",
+                                height=ui(44),
+                                on_click=handle_user_send,
+                                col={"xs": 12, "sm": 2},
+                            ),
+                        ], spacing=8, run_spacing=8),
+                    ], spacing=0),
+                ),
+            ], expand=True, spacing=0),
         )
 
         right_panel = ft.Container(
-            width=270, bgcolor=CARD_BG, border=ft.Border.only(left=ft.BorderSide(1, BORDER_COLOR)), padding=15,
+            col={"xs": 12, "lg": 3},
+            bgcolor=PAGE_BG,
+            padding=12,
             content=ft.Column([
-                ft.Row([
-                    ico("assignment", size=16, color=PRIMARY_BLUE),
-                    ft.Text("Session Overview", size=13, weight="bold", color=TEXT_DARK),
-                ], spacing=6),
-                ft.Divider(color=BORDER_COLOR, height=12),
-
-                ft.Text("CURRENT CASE", size=9, weight="bold", color=TEXT_MUTED),
-                ft.Row([ft.Text("Case ID", size=11, color=TEXT_MUTED), ov_id], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Status", size=11, color=TEXT_MUTED), ov_status_container], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Sector", size=11, color=TEXT_MUTED), ov_sector_container], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Sentiment", size=11, color=TEXT_MUTED), ov_sentiment_container], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Language", size=11, color=TEXT_MUTED), ov_lang], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Confidence", size=11, color=TEXT_MUTED), ov_conf], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-
-                ft.Divider(color=BORDER_COLOR, height=12),
-                ft.Text("RECENT CASES", size=9, weight="bold", color=TEXT_MUTED),
-                recent_cases_column,
-
-                ft.Divider(color=BORDER_COLOR, height=12),
-                ft.Row([
-                    ico("verified_user", size=14, color="#10B981"),
-                    ft.Text("COMMUNITY INTERVENOR RUBRIC", size=9, weight="bold", color=TEXT_MUTED)
-                ], spacing=4),
                 ft.Container(
-                    bgcolor="#F8FAFC", border=make_border(BORDER_COLOR), border_radius=6, padding=8,
+                    bgcolor=CARD_BG,
+                    border=ft.Border.all(1, BORDER_COLOR),
+                    border_radius=10,
+                    padding=15,
                     content=ft.Column([
-                        ft.Row([ft.Text("Evaluations Logged", size=10, color=TEXT_MUTED), ft.Text(str(fetch_accuracy_ratings_stats().get("total_evaluations", 8)), size=10, weight="bold", color=TEXT_DARK)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                        ft.Row([ft.Text("Average Score", size=10, color=TEXT_MUTED), ft.Text(f"{fetch_accuracy_ratings_stats().get('avg_overall', 4.80):.2f} / 5.0", size=10, weight="bold", color="#10B981")], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                        ft.Row([ft.Text("Inter-Rater Reliability", size=10, color=TEXT_MUTED), ft.Text("κ = 0.82 (Substantial)", size=9.5, weight="bold", color=PRIMARY_BLUE)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                        ft.Container(height=4),
-                        ft.Button(
-                            content=ft.Row([ico("star", size=12, color="white"), ft.Text("Rate Current Case", size=10, color="white", weight="bold")], spacing=4, alignment=ft.MainAxisAlignment.CENTER),
-                            bgcolor="#2563EB", height=28,
-                            on_click=lambda e: open_intervenor_rating_dialog(current_session_case["code"])
+                        ft.Row([
+                            ico("assignment_outlined", size=ui(17), color=PRIMARY_BLUE),
+                            ft.Text("Case Overview", size=ui(13), weight="bold", color=TEXT_DARK),
+                        ], spacing=6),
+                        ft.Divider(color=BORDER_COLOR, height=ui(12)),
+                        ft.Row([ft.Text("Case ID", size=ui(10.5), color=TEXT_MUTED), ov_id], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Row([ft.Text("Status", size=ui(10.5), color=TEXT_MUTED), ov_status_container], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Row([ft.Text("Sector", size=ui(10.5), color=TEXT_MUTED), ov_sector_container], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Row([ft.Text("Sentiment", size=ui(10.5), color=TEXT_MUTED), ov_sentiment_container], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Row([ft.Text("Language", size=ui(10.5), color=TEXT_MUTED), ov_lang], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Row([ft.Text("Confidence", size=ui(10.5), color=TEXT_MUTED), ov_conf], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    ], spacing=7),
+                ),
+                ft.Container(height=ui(10)),
+                ft.Container(
+                    bgcolor=CARD_BG,
+                    border=ft.Border.all(1, BORDER_COLOR),
+                    border_radius=10,
+                    padding=15,
+                    content=ft.Column([
+                        ft.Row([
+                            ico("key_outlined", size=ui(17), color=PRIMARY_BLUE),
+                            ft.Text("Private Tracking", size=ui(13), weight="bold", color=TEXT_DARK),
+                        ], spacing=6),
+                        ft.Text("Tracking PIN", size=ui(9.5), color=TEXT_MUTED),
+                        ov_tracking_pin,
+                        ft.Text(
+                            (
+                                "This complaint is linked to your resident account. Keep the PIN as a backup for private case recovery."
+                                if resident_is_registered()
+                                else "Guest access: save both the Case ID and this private PIN to track the complaint later."
+                            ),
+                            size=ui(9.2), color=TEXT_MUTED,
                         ),
                         ft.OutlinedButton(
-                            content=ft.Row([ico("verified", size=12, color="#059669"), ft.Text("Validation Info", size=10, color="#059669", weight="bold")], spacing=4, alignment=ft.MainAxisAlignment.CENTER),
-                            height=28,
-                            on_click=lambda e: open_blgu_validation_dialog()
-                        )
-                    ], spacing=4)
+                        content=ft.Text("Track a Case", size=ui(14)),
+                            on_click=lambda e: show_track_case_dialog(),
+                        ),
+                    ], spacing=6),
                 ),
-
-                ft.Divider(color=BORDER_COLOR, height=12),
-                ft.Text("MODEL & TRAINING INFO", size=9, weight="bold", color=TEXT_MUTED),
-                ft.Row([ft.Text("Primary", size=11, color=TEXT_MUTED), ft.Text("XLM-RoBERTa", size=11, weight="bold", color=TEXT_DARK)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Secondary", size=11, color=TEXT_MUTED), ft.Text("mBERT", size=11, weight="bold", color=TEXT_DARK)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Pipeline Format", size=11, color=TEXT_MUTED), ft.Text("Jupyter (Production Pipeline)", size=10, weight="bold", color="#2563EB")], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Validation", size=11, color=TEXT_MUTED), ft.Text("LGU Validated", size=10, weight="bold", color="#10B981")], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Corpus", size=11, color=TEXT_MUTED), ft.Text("500 Municipal Records", size=10, weight="bold", color=TEXT_DARK)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Active Engine", size=11, color=TEXT_MUTED), ft.Text("Rule & Baseline ML", size=10, weight="bold", color=PRIMARY_BLUE)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([ft.Text("Version", size=11, color=TEXT_MUTED), ft.Text("v3.0.0-Production", size=11, weight="bold", color=TEXT_DARK)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-            ], scroll=ft.ScrollMode.AUTO, expand=True, spacing=6)
+                ft.Container(height=ui(10)),
+                ft.Container(
+                    expand=True,
+                    bgcolor=CARD_BG,
+                    border=ft.Border.all(1, BORDER_COLOR),
+                    border_radius=10,
+                    padding=15,
+                    content=ft.Column([
+                        ft.Text("Recent Cases", size=ui(12.5), weight="bold", color=TEXT_DARK),
+                        ft.Divider(color=BORDER_COLOR, height=ui(10)),
+                        recent_cases_column,
+                    ], spacing=5, scroll=ft.ScrollMode.AUTO),
+                ),
+                ft.Container(height=ui(10)),
+                ft.Container(
+                    bgcolor=SURFACE_ALT,
+                    border=ft.Border.all(1, BORDER_COLOR),
+                    border_radius=8,
+                    padding=10,
+                    content=ft.Row([
+                        ico("privacy_tip_outlined", size=ui(15), color=PRIMARY_BLUE),
+                        ft.Text(
+                            (
+                                "Your account keeps a private history of complaints and status updates."
+                                if resident_is_registered()
+                                else "Guest complaints remain private. Save the Case ID and tracking PIN for future access."
+                            ),
+                            size=ui(9.3), color=TEXT_MUTED, expand=True,
+                        ),
+                    ], spacing=7),
+                ),
+            ], expand=True, spacing=0),
         )
 
-        return ft.Row(
-            [resident_sidebar, center_chat_panel, right_panel],
+        return ft.Column(
+            [
+                resident_top_header,
+                resident_nav_bar,
+                ft.ResponsiveRow(
+                    controls=[center_chat_panel, right_panel],
+                    expand=True,
+                    spacing=0,
+                    run_spacing=0,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
+                    scroll=ft.ScrollMode.AUTO,
+                ),
+            ],
             expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
             spacing=0,
         )
 
     # ------------------------------------------------------------
-    # FIGURE 2: ADMIN TRIAGE DASHBOARD (DARK THEME)
+    # FIGURE 2: ADMIN TRIAGE DASHBOARD (SSS-INSPIRED LIGHT THEME)
     # ------------------------------------------------------------
     def build_admin_dashboard():
-        page.theme_mode = ft.ThemeMode.DARK
-        page.bgcolor = "#0B0F17"
+        dark_mode = bool(ui_preferences.get("admin_dark", False))
+        page.theme_mode = ft.ThemeMode.DARK if dark_mode else ft.ThemeMode.LIGHT
 
-        CARD_BG = "#151B26"
-        CARD_BORDER = "#212B3B"
-        TEXT_MUTED = "#9CA3AF"
-        ACCENT_RED = "#EF4444"
-        ACCENT_ORANGE = "#F59E0B"
-        ACCENT_BLUE = "#3B82F6"
-        ACCENT_GREEN = "#10B981"
+        PAGE_BG = "#0F1722" if dark_mode else "#EAF3FA"
+        CARD_BG = "#151F2D" if dark_mode else "#FFFFFF"
+        HEADER_BG = "#111A27" if dark_mode else "#FFFFFF"
+        CARD_BORDER = "#2A394B" if dark_mode else "#D8E4EF"
+        TEXT_DARK = "#E7EDF5" if dark_mode else "#22324A"
+        TEXT_MUTED = "#9AA9BC" if dark_mode else "#6B7A90"
+        TEXT_SECONDARY = "#AAB7C7" if dark_mode else "#53657D"
+        SURFACE_ALT = "#192433" if dark_mode else "#F7FAFD"
+        SOFT_BLUE = "#1B2A3D" if dark_mode else "#EEF4FA"
+        ACCENT_RED = "#D07A7A" if dark_mode else "#A84C4C"
+        ACCENT_ORANGE = "#C59A58" if dark_mode else "#9A6E2E"
+        ACCENT_BLUE = "#79A8F2" if dark_mode else "#2F5DA8"
+        ACCENT_GREEN = "#6DB69C" if dark_mode else "#2F7D67"
+        page.bgcolor = PAGE_BG
 
         all_cases = fetch_all_complaints()
+
+        if not admin_notification_state["initialized"]:
+            admin_notification_state["last_seen_id"] = max(
+                (int(case.get("id") or 0) for case in all_cases),
+                default=0,
+            )
+            admin_notification_state["initialized"] = True
+
         kpis = compute_kpis()
         sector_breakdown_data = compute_sector_breakdown()
-        selected_case = all_cases[0] if all_cases else None
+
+        # Workflow buckets: only new/unprocessed reports stay in the Active Case Queue.
+        ACTIVE_STATUSES = {"", "Pending", "New", "Under Review"}
+        ASSIGNED_STATUSES = {"Assigned", "Assigned to Committee", "Approved"}
+        ESCALATED_STATUSES = {"Escalated", "Overridden"}
+        RESOLVED_STATUSES = {"Resolved", "Closed"}
+
+        def _case_status(case):
+            return str(case.get("status") or "Pending").strip()
+
+        def _cases_for_statuses(cases, statuses):
+            return [case for case in cases if _case_status(case) in statuses]
+
+        # Admin complaint queue defaults to grouped/sorted by sector.
+        admin_sort_state = {"value": admin_queue_state.get("sort", "Sector (A-Z)")}
+
+        def _case_id(case):
+            try:
+                return int(case.get("id") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        def _sort_admin_cases(cases):
+            items = list(cases)
+            mode = admin_sort_state["value"]
+
+            if mode == "Oldest to Newest":
+                return sorted(items, key=_case_id)
+
+            if mode == "Newest to Oldest":
+                return sorted(items, key=_case_id, reverse=True)
+
+            if mode == "Priority: Urgent First":
+                priority_rank = {
+                    "Urgent": 0,
+                    "High": 1,
+                    "Medium": 2,
+                    "Low": 3,
+                }
+                return sorted(
+                    items,
+                    key=lambda case: (
+                        priority_rank.get(
+                            str(case.get("priority") or "Medium"),
+                            4,
+                        ),
+                        -_case_id(case),
+                    ),
+                )
+
+            # Stable two-pass sort keeps newest cases first inside each sector.
+            items = sorted(items, key=_case_id, reverse=True)
+            return sorted(
+                items,
+                key=lambda case: str(case.get("sector") or "Others / General").lower(),
+                reverse=(mode == "Sector (Z-A)"),
+            )
+
+        def _filter_active_cases(cases):
+            search = str(admin_queue_state.get("search") or "").strip().lower()
+            sector_filter = str(admin_queue_state.get("sector") or "All Sectors")
+
+            filtered = []
+            for case in cases:
+                if sector_filter != "All Sectors" and str(case.get("sector") or "") != sector_filter:
+                    continue
+
+                if search:
+                    haystack = " ".join([
+                        str(case.get("case_code") or ""),
+                        str(case.get("raw_text") or ""),
+                        str(case.get("sector") or ""),
+                        str(case.get("sentiment") or ""),
+                        str(case.get("priority") or ""),
+                        str(case.get("submitted_by") or ""),
+                    ]).lower()
+                    if search not in haystack:
+                        continue
+
+                filtered.append(case)
+
+            return _sort_admin_cases(filtered)
+
+        active_cases = _sort_admin_cases(
+            _cases_for_statuses(all_cases, ACTIVE_STATUSES)
+        )
+        assigned_cases = _sort_admin_cases(
+            _cases_for_statuses(all_cases, ASSIGNED_STATUSES)
+        )
+        escalated_cases = _sort_admin_cases(
+            _cases_for_statuses(all_cases, ESCALATED_STATUSES)
+        )
+        resolved_cases = _sort_admin_cases(
+            _cases_for_statuses(all_cases, RESOLVED_STATUSES)
+        )
+        selected_case = None
+        selected_code = admin_tab_state.get("selected_case_code")
+        if selected_code:
+            selected_case = next(
+                (case for case in active_cases if case.get("case_code") == selected_code),
+                None,
+            )
+        if selected_case is None:
+            selected_case = active_cases[0] if active_cases else None
 
         trend_days, spike_warning_text = compute_sentiment_trends()
 
         def handle_export_csv():
             ok, cnt, path = export_complaints_to_csv()
             if ok:
-                show_toast(f"✓ Exported {cnt} records to {os.path.basename(path)}")
+                show_toast(f"Exported {cnt} records to {os.path.basename(path)}")
             else:
                 show_toast(f"Export error: {path}")
 
         def open_case_queue_dialog():
-            queue_cases = fetch_all_complaints()
+            queue_cases = _sort_admin_cases(_cases_for_statuses(fetch_all_complaints(), ACTIVE_STATUSES))
             case_items = []
             for c in queue_cases[:25]:
                 prio_bg = ACCENT_RED if c.get("priority") == "Urgent" else (ACCENT_ORANGE if c.get("priority") == "High" else ACCENT_BLUE)
                 case_items.append(
                     ft.Container(
-                        padding=10, bgcolor="#1A2332", border=make_border(CARD_BORDER), border_radius=6,
+                        padding=10, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=6,
                         content=ft.Row([
                             ft.Column([
                                 ft.Row([
-                                    ft.Text(c["case_code"], size=11, weight="bold", color="white"),
-                                    ft.Container(content=ft.Text(c.get("priority", "Medium"), size=9, color="white", weight="bold"), bgcolor=prio_bg, padding=ft.Padding.only(left=5, right=5, top=1, bottom=1), border_radius=3),
-                                    ft.Text(c.get("sector", "General"), size=10, color=ACCENT_BLUE),
+                                    ft.Text(c["case_code"], size=ui(12.5), weight="bold", color=TEXT_DARK),
+                                    ft.Container(
+                                        width=ui(84),
+                                        height=ui(30),
+                                        alignment=ft.Alignment.CENTER,
+                                        content=ft.Text(
+                                            c.get("priority", "Medium"),
+                                            size=ui(10.5),
+                                            color="white",
+                                            weight="bold",
+                                            text_align=ft.TextAlign.CENTER,
+                                        ),
+                                        bgcolor=prio_bg,
+                                        border_radius=ui(6),
+                                    ),
+                                    ft.Text(c.get("sector", "General"), size=ui(11.5), color=ACCENT_BLUE),
                                 ], spacing=6),
-                                ft.Text(c["raw_text"][:75] + ("..." if len(c["raw_text"]) > 75 else ""), size=10.5, color=TEXT_MUTED),
+                                ft.Text(c["raw_text"][:75] + ("..." if len(c["raw_text"]) > 75 else ""), size=ui(12), color=TEXT_MUTED),
                             ], expand=True, spacing=2),
                             ft.Button(
-                                "Inspect", height=26,
+                        content=ft.Text("Inspect", size=ui(14.5)), height=ui(26),
                                 on_click=lambda e, sc=c: (close_dialog(q_dlg), render_case_inspector(sc))
                             )
                         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
@@ -2437,94 +3313,250 @@ def main(page: ft.Page):
                 )
             q_dlg = ft.AlertDialog(
                 title=ft.Row([
-                    ico("queue", size=20, color=ACCENT_RED),
-                    ft.Text("Priority Case Queue (Urgent & High Triage)", size=14, weight="bold", color="white")
+                    ico("queue", size=ui(23), color=ACCENT_RED),
+                    ft.Text("Priority Case Queue (Urgent & High Triage)", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
                     width=540, height=400,
                     content=ft.Column([
                         ft.Row([
-                            ft.Text(f"Showing top {len(case_items)} prioritized incidents", size=11, color=TEXT_MUTED),
-                            ft.Button("📥 Export to CSV", height=26, bgcolor="#2563EB", color="white", on_click=lambda e: handle_export_csv())
+                            ft.Text(f"Showing top {len(case_items)} prioritized incidents", size=ui(12.5), color=TEXT_MUTED),
+                            ft.Button(content=ft.Text("📥 Export to CSV", size=ui(14.5)), height=ui(26), bgcolor="#2563EB", color="white", on_click=lambda e: handle_export_csv())
                         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                        ft.Divider(color=CARD_BORDER, height=8),
+                        ft.Divider(color=CARD_BORDER, height=ui(8)),
                         ft.Column(case_items, scroll=ft.ScrollMode.AUTO, expand=True, spacing=6)
                     ], spacing=6)
                 ),
-                actions=[ft.TextButton("Close", on_click=lambda e: close_dialog(q_dlg))]
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(q_dlg))]
             )
             open_dialog(q_dlg)
 
-        def open_feedback_logs_dialog():
-            all_logs = fetch_all_complaints()
-            log_items = []
-            for c in all_logs[:30]:
-                log_items.append(
+        def open_workflow_task_dialog(bucket_name):
+            bucket_map = {
+                "Assigned": ASSIGNED_STATUSES,
+                "Escalated": ESCALATED_STATUSES,
+                "Resolved": RESOLVED_STATUSES,
+            }
+            statuses = bucket_map.get(bucket_name, set())
+            cases = _sort_admin_cases(_cases_for_statuses(fetch_all_complaints(), statuses))
+            items = []
+            for case in cases[:50]:
+                priority = case.get("priority", "Medium")
+                p_color = ACCENT_RED if priority == "Urgent" else (ACCENT_ORANGE if priority == "High" else ACCENT_BLUE)
+                items.append(
                     ft.Container(
-                        padding=8, bgcolor="#131A26", border=make_border(CARD_BORDER), border_radius=6,
-                        content=ft.Column([
-                            ft.Row([
-                                ft.Text(c["case_code"], size=10.5, weight="bold", color="white"),
-                                ft.Text(str(c.get("submitted_at", ""))[:19].replace("T", " "), size=9.5, color=TEXT_MUTED),
-                                ft.Text(c.get("status", "Pending"), size=9.5, weight="bold", color=ACCENT_GREEN if c.get("status") in ("Resolved", "Approved") else ACCENT_ORANGE),
-                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                            ft.Text(f'"{c["raw_text"]}"', size=10.5, color=TEXT_MUTED),
-                            ft.Row([
-                                ft.Text(f"Sector: {c.get('sector', 'General')}", size=9, color=ACCENT_BLUE),
-                                ft.Text(f"Sentiment: {c.get('sentiment', 'Neutral')} ({c.get('score', 0):.2f})", size=9, color=ACCENT_ORANGE),
-                                ft.Text(f"Conf: {c.get('confidence', '91%')}", size=9, color=ACCENT_GREEN),
-                            ], spacing=10)
-                        ], spacing=3)
+                        padding=10, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=7,
+                        content=ft.Row([
+                            ft.Column([
+                                ft.Row([
+                                    ft.Text(case.get("case_code", "—"), size=ui(12), weight="bold", color=ACCENT_BLUE),
+                                    ft.Text(_case_status(case), size=ui(11), weight="bold", color=TEXT_DARK),
+                                ], spacing=8),
+                                ft.Text(case.get("raw_text", "")[:85] + ("..." if len(case.get("raw_text", "")) > 85 else ""), size=ui(11.5), color=TEXT_MUTED),
+                                ft.Text(f"{case.get('sector', 'General')} · {priority}", size=ui(10.5), color=p_color),
+                            ], spacing=2, expand=True),
+                            ft.Button(
+                        content=ft.Text("Review", size=ui(14.5)), height=ui(28),
+                                on_click=lambda e, selected=case: (close_dialog(task_dlg), open_case_review_dialog(selected)),
+                            ),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     )
                 )
+            if not items:
+                items = [ft.Container(
+                    padding=25, alignment=ft.Alignment.CENTER,
+                    content=ft.Text(f"No {bucket_name.lower()} cases.", color=TEXT_MUTED),
+                )]
+
+            title = "Assigned Tasks" if bucket_name == "Assigned" else ("Escalated Cases" if bucket_name == "Escalated" else "Resolved Cases")
+            task_dlg = ft.AlertDialog(
+                title=ft.Text(title, size=ui(17), weight="bold", color=TEXT_DARK),
+                content=ft.Container(
+                    width=610, height=430,
+                    content=ft.Column([
+                        ft.Text(f"{len(cases)} case(s) currently in this workflow stage.", size=ui(11.5), color=TEXT_MUTED),
+                        ft.Divider(color=CARD_BORDER, height=ui(8)),
+                        ft.Column(items, spacing=6, scroll=ft.ScrollMode.AUTO, expand=True),
+                    ], spacing=5),
+                ),
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(task_dlg))],
+            )
+            open_dialog(task_dlg)
+
+        def _build_feedback_log_items(limit=100):
+            feedback_entries = database.list_feedback_entries(limit=limit)
+            items = []
+
+            for entry in feedback_entries:
+                comment = (entry.get("feedback_notes") or "").strip()
+                if not comment:
+                    comment = "No written comment."
+
+                submitted = str(entry.get("created_at") or "").replace("T", " ")
+                case_code = entry.get("case_code") or "Unlinked"
+                evaluator = entry.get("evaluator_group") or "Resident / Evaluator"
+
+                avg_rating = (
+                    int(entry.get("sentiment_accuracy") or 0)
+                    + int(entry.get("sector_correctness") or 0)
+                    + int(entry.get("recommendation_relevance") or 0)
+                    + int(entry.get("system_usability") or 0)
+                ) / 4.0
+
+                items.append(
+                    ft.Container(
+                        padding=11,
+                        bgcolor=SURFACE_ALT,
+                        border=make_border(CARD_BORDER),
+                        border_radius=7,
+                        content=ft.Column([
+                            ft.ResponsiveRow([
+                                ft.Container(
+                                    col={"xs": 12, "sm": 8},
+                                    content=ft.Column([
+                                        ft.Text(
+                                            case_code,
+                                            size=ui(12),
+                                            weight="bold",
+                                            color=ACCENT_BLUE,
+                                        ),
+                                        ft.Text(
+                                            evaluator,
+                                            size=ui(10.5),
+                                            color=TEXT_MUTED,
+                                        ),
+                                    ], spacing=1),
+                                ),
+                                ft.Container(
+                                    col={"xs": 12, "sm": 4},
+                                    alignment=ft.Alignment.CENTER_RIGHT,
+                                    content=ft.Text(
+                                        submitted[:19],
+                                        size=ui(10.5),
+                                        color=TEXT_MUTED,
+                                    ),
+                                ),
+                            ], spacing=6, run_spacing=4),
+                            ft.Container(
+                                padding=9,
+                                bgcolor=CARD_BG,
+                                border=make_border(CARD_BORDER),
+                                border_radius=6,
+                                content=ft.Text(
+                                    f'“{comment}”',
+                                    size=ui(12),
+                                    color=TEXT_DARK,
+                                ),
+                            ),
+                            ft.Row([
+                                ft.Text(
+                                    f"Average rating: {avg_rating:.1f}/5",
+                                    size=ui(11),
+                                    weight="bold",
+                                    color=ACCENT_GREEN,
+                                ),
+                                ft.Text(
+                                    f"Sector: {entry.get('sector') or '—'}",
+                                    size=ui(10.8),
+                                    color=TEXT_SECONDARY,
+                                ),
+                                ft.Text(
+                                    f"Sentiment: {entry.get('sentiment') or '—'}",
+                                    size=ui(10.8),
+                                    color=TEXT_SECONDARY,
+                                ),
+                            ], spacing=10, wrap=True),
+                            ft.Text(
+                                (
+                                    "Related complaint: "
+                                    + str(entry.get("complaint_text") or "")[:130]
+                                    + ("..." if len(str(entry.get("complaint_text") or "")) > 130 else "")
+                                ),
+                                size=ui(10.5),
+                                color=TEXT_MUTED,
+                                italic=True,
+                            ),
+                        ], spacing=5),
+                    )
+                )
+
+            if not items:
+                items = [
+                    ft.Container(
+                        padding=28,
+                        alignment=ft.Alignment.CENTER,
+                        content=ft.Column([
+                            ico("forum_outlined", size=ui(28), color=TEXT_MUTED),
+                            ft.Text(
+                                "No resident feedback has been submitted yet.",
+                                size=ui(12.5),
+                                weight="bold",
+                                color=TEXT_DARK,
+                            ),
+                            ft.Text(
+                                'Feedback appears here after a resident uses "Give Feedback" and submits the rating/comment form.',
+                                size=ui(12.5),
+                                color=TEXT_MUTED,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=5),
+                    )
+                ]
+
+            return feedback_entries, items
+
+        def open_feedback_logs_dialog():
+            feedback_entries, log_items = _build_feedback_log_items(limit=100)
             f_dlg = ft.AlertDialog(
                 title=ft.Row([
-                    ico("chat_bubble_outline", size=20, color=ACCENT_BLUE),
-                    ft.Text("Citizen Feedback Logs & Audit Trail", size=14, weight="bold", color="white")
+                    ico("forum_outlined", size=ui(23), color=ACCENT_BLUE),
+                    ft.Text("Resident Feedback Logs", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
-                    width=550, height=420,
+                    width=620,
+                    height=450,
                     content=ft.Column([
-                        ft.Row([
-                            ft.Text(f"Total Database Submissions: {len(all_logs)}", size=11, color=TEXT_MUTED),
-                            ft.Button("📥 Export All to CSV", height=26, bgcolor="#2563EB", color="white", on_click=lambda e: handle_export_csv())
-                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                        ft.Divider(color=CARD_BORDER, height=8),
-                        ft.Column(log_items, scroll=ft.ScrollMode.AUTO, expand=True, spacing=6)
-                    ], spacing=6)
+                        ft.Text(
+                            f"Feedback submissions: {len(feedback_entries)}",
+                            size=ui(12.5),
+                            color=TEXT_MUTED,
+                        ),
+                        ft.Divider(color=CARD_BORDER, height=ui(8)),
+                        ft.Column(log_items, scroll=ft.ScrollMode.AUTO, expand=True, spacing=6),
+                    ], spacing=6),
                 ),
-                actions=[ft.TextButton("Close", on_click=lambda e: close_dialog(f_dlg))]
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(f_dlg))],
             )
             open_dialog(f_dlg)
 
         def open_sentiment_trends_dialog():
             s_dlg = ft.AlertDialog(
                 title=ft.Row([
-                    ico("show_chart", size=20, color=ACCENT_BLUE),
-                    ft.Text("7-Day Longitudinal Sentiment Analytics", size=14, weight="bold", color="white")
+                    ico("show_chart", size=ui(23), color=ACCENT_BLUE),
+                    ft.Text("7-Day Longitudinal Sentiment Analytics", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
                     width=500, height=350,
                     content=ft.Column([
-                        ft.Text("Longitudinal Sentiment Shifts & Anomaly Detection", size=11, weight="bold", color="white"),
-                        ft.Text("Monitors citizen sentiment fluctuations across Bikol-Naga, Filipino, and English submissions to identify localized service disruptions.", size=10.5, color=TEXT_MUTED),
-                        ft.Divider(color=CARD_BORDER, height=8),
+                        ft.Text("Longitudinal Sentiment Shifts & Anomaly Detection", size=ui(12.5), weight="bold", color="white"),
+                        ft.Text("Monitors citizen sentiment fluctuations across Bikol-Naga, Filipino, and English submissions to identify localized service disruptions.", size=ui(12), color=TEXT_MUTED),
+                        ft.Divider(color=CARD_BORDER, height=ui(8)),
                         ft.Container(
                             bgcolor="#1E1419", border=make_border("#5A1A24"), border_radius=6, padding=10,
                             content=ft.Column([
-                                ft.Text("CURRENT ANOMALY / SPIKE ALERT", size=9.5, weight="bold", color=ACCENT_RED),
-                                ft.Text(spike_warning_text, size=11, weight="bold", color="white"),
-                                ft.Text("Anomaly trigger: Grievance density exceeds 2.5x baseline moving average within a 24-hour reporting window.", size=9.5, color=TEXT_MUTED)
+                                ft.Text("CURRENT ANOMALY / SPIKE ALERT", size=ui(11), weight="bold", color=ACCENT_RED),
+                                ft.Text(spike_warning_text, size=ui(12.5), weight="bold", color="white"),
+                                ft.Text("Anomaly trigger: Grievance density exceeds 2.5x baseline moving average within a 24-hour reporting window.", size=ui(11), color=TEXT_MUTED)
                             ], spacing=3)
                         ),
-                        ft.Divider(color=CARD_BORDER, height=8),
-                        ft.Text("SEVERITY DISTRIBUTION (CORPUS):", size=10, weight="bold", color=TEXT_MUTED),
-                        ft.Text("• Negative Sentiment (Critical / Action Needed): ~72% of submissions", size=10, color=ACCENT_RED),
-                        ft.Text("• Neutral Sentiment (Administrative Inquiries / Clarifications): ~18%", size=10, color=ACCENT_ORANGE),
-                        ft.Text("• Positive Sentiment (Commendations & Resolution Confirmations): ~10%", size=10, color=ACCENT_GREEN),
+                        ft.Divider(color=CARD_BORDER, height=ui(8)),
+                        ft.Text("SEVERITY DISTRIBUTION (CORPUS):", size=ui(11.5), weight="bold", color=TEXT_MUTED),
+                        ft.Text("• Negative Sentiment (Critical / Action Needed): ~72% of submissions", size=ui(11.5), color=ACCENT_RED),
+                        ft.Text("• Neutral Sentiment (Administrative Inquiries / Clarifications): ~18%", size=ui(11.5), color=ACCENT_ORANGE),
+                        ft.Text("• Positive Sentiment (Commendations & Resolution Confirmations): ~10%", size=ui(11.5), color=ACCENT_GREEN),
                     ], spacing=6, scroll=ft.ScrollMode.AUTO)
                 ),
-                actions=[ft.TextButton("Close", on_click=lambda e: close_dialog(s_dlg))]
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(s_dlg))]
             )
             open_dialog(s_dlg)
 
@@ -2533,30 +3565,30 @@ def main(page: ft.Page):
             for s in sector_breakdown_data:
                 sec_items.append(
                     ft.Container(
-                        padding=8, bgcolor="#131A26", border=make_border(CARD_BORDER), border_radius=6,
+                        padding=8, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=6,
                         content=ft.Row([
                             ft.Column([
-                                ft.Text(s["sector"], size=11, weight="bold", color="white"),
-                                ft.Text(f"Precedent: {PRECEDENT_MAP.get(s['sector'], 'Naga City Citizen Charter')[:45]}...", size=9.5, color=TEXT_MUTED),
+                                ft.Text(s["sector"], size=ui(12.5), weight="bold", color=TEXT_DARK),
+                                ft.Text(f"Precedent: {PRECEDENT_MAP.get(s['sector'], 'Naga City Citizen Charter')[:45]}...", size=ui(11), color=TEXT_MUTED),
                             ], expand=True, spacing=2),
-                            ft.Text(f"{s['count']} cases ({s['pct']}%)", size=11, weight="bold", color=ACCENT_BLUE)
+                            ft.Text(f"{s['count']} cases ({s['pct']}%)", size=ui(12.5), weight="bold", color=ACCENT_BLUE)
                         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
                     )
                 )
             sec_dlg = ft.AlertDialog(
                 title=ft.Row([
-                    ico("pie_chart_outline", size=20, color=ACCENT_ORANGE),
-                    ft.Text("Sectoral Resource Allocation & Governance Report", size=14, weight="bold", color="white")
+                    ico("pie_chart_outline", size=ui(23), color=ACCENT_ORANGE),
+                    ft.Text("Sectoral Resource Allocation & Governance Report", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
                     width=520, height=360,
                     content=ft.Column([
-                        ft.Text("Municipal Sector Breakdown across active registered cases:", size=10.5, color=TEXT_MUTED),
-                        ft.Divider(color=CARD_BORDER, height=8),
+                        ft.Text("Municipal Sector Breakdown across active registered cases:", size=ui(12), color=TEXT_MUTED),
+                        ft.Divider(color=CARD_BORDER, height=ui(8)),
                         ft.Column(sec_items, spacing=6, scroll=ft.ScrollMode.AUTO, expand=True)
                     ], spacing=6)
                 ),
-                actions=[ft.TextButton("Close", on_click=lambda e: close_dialog(sec_dlg))]
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(sec_dlg))]
             )
             open_dialog(sec_dlg)
 
@@ -2565,292 +3597,979 @@ def main(page: ft.Page):
             for sec, law in PRECEDENT_MAP.items():
                 prec_items.append(
                     ft.Container(
-                        padding=10, bgcolor="#131A26", border=make_border(CARD_BORDER), border_radius=6,
+                        padding=10, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=6,
                         content=ft.Column([
                             ft.Row([
-                                ico("gavel", size=14, color=ACCENT_GREEN),
-                                ft.Text(sec, size=11, weight="bold", color="white")
+                                ico("gavel", size=ui(17), color=ACCENT_GREEN),
+                                ft.Text(sec, size=ui(12.5), weight="bold", color=TEXT_DARK)
                             ], spacing=6),
-                            ft.Text(law, size=10.5, color=ACCENT_BLUE),
-                            ft.Text("Governs SLA, mediation summons, inter-agency endorsements, and administrative action.", size=9.5, color=TEXT_MUTED)
+                            ft.Text(law, size=ui(12), color=ACCENT_BLUE),
+                            ft.Text("Governs SLA, mediation summons, inter-agency endorsements, and administrative action.", size=ui(11), color=TEXT_MUTED)
                         ], spacing=3)
                     )
                 )
             p_dlg = ft.AlertDialog(
                 title=ft.Row([
-                    ico("menu_book", size=20, color=ACCENT_GREEN),
-                    ft.Text("Precedent & Legal Governance Library (RAG Knowledgebase)", size=14, weight="bold", color="white")
+                    ico("menu_book", size=ui(23), color=ACCENT_GREEN),
+                    ft.Text("Precedent & Legal Governance Library (RAG Knowledgebase)", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
                     width=520, height=380,
                     content=ft.Column([
-                        ft.Text("All AI triage recommendations are grounded in indexed local ordinances and national laws:", size=10.5, color=TEXT_MUTED),
-                        ft.Divider(color=CARD_BORDER, height=8),
+                        ft.Text("All AI triage recommendations are grounded in indexed local ordinances and national laws:", size=ui(12), color=TEXT_MUTED),
+                        ft.Divider(color=CARD_BORDER, height=ui(8)),
                         ft.Column(prec_items, spacing=8, scroll=ft.ScrollMode.AUTO, expand=True)
                     ], spacing=6)
                 ),
-                actions=[ft.TextButton("Close", on_click=lambda e: close_dialog(p_dlg))]
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(p_dlg))]
             )
             open_dialog(p_dlg)
 
-        # Sidebar
-        admin_sidebar = ft.Container(
-            width=230, bgcolor="#0F141C", border=ft.Border.only(right=ft.BorderSide(1, CARD_BORDER)),
-            padding=15,
-            content=ft.Column([
-                ft.Row([
-                    ico("account_balance", color=ACCENT_GREEN, size=28),
-                    ft.Column([
-                        ft.Text("BaranGAI DSS", size=15, weight="bold", color="white"),
-                        ft.Text("Barangay Admin Panel", size=9, color=TEXT_MUTED)
-                    ], spacing=0)
-                ]),
-                ft.Divider(height=20, color=CARD_BORDER),
-
-                ft.Text("OVERVIEW", size=9, weight="bold", color=TEXT_MUTED),
-                ft.Container(
-                    content=ft.Row([ico("dashboard", size=16, color=ACCENT_GREEN), ft.Text("Dashboard", color="white", weight="bold", size=12)]),
-                    bgcolor="#1A2332", padding=10, border_radius=6,
-                    on_click=lambda e: set_active_view("admin")
-                ),
-                ft.Container(
-                    content=ft.Row([
-                        ico("queue", size=16, color=TEXT_MUTED),
-                        ft.Text("Case Queue", color=TEXT_MUTED, size=12),
-                        ft.Container(expand=True),
-                        ft.Container(content=ft.Text(str(kpis["urgent_high"]), size=10, color="white", weight="bold"), bgcolor=ACCENT_RED, padding=ft.Padding.only(left=6, right=6, top=1, bottom=1), border_radius=10)
-                    ]),
-                    padding=10,
-                    on_click=lambda e: open_case_queue_dialog()
-                ),
-                ft.Container(
-                    content=ft.Row([ico("chat_bubble_outline", size=16, color=TEXT_MUTED), ft.Text("Feedback Logs", color=TEXT_MUTED, size=12)]),
-                    padding=10,
-                    on_click=lambda e: open_feedback_logs_dialog()
-                ),
-
-                ft.Container(height=10),
-                ft.Text("ANALYSIS & CITIZEN PORTAL", size=9, weight="bold", color=TEXT_MUTED),
-                ft.Container(
-                    content=ft.Row([ico("chat_bubble_outline", size=16, color=ACCENT_BLUE), ft.Text("Resident Chatbot (Citizen Portal)", color="#93C5FD", size=11.5, weight="w500")]),
-                    bgcolor="#1E293B", padding=10, border_radius=6, on_click=lambda e: set_active_view("resident")
-                ),
-                ft.Container(
-                    content=ft.Row([ico("show_chart", size=16, color=TEXT_MUTED), ft.Text("Sentiment Trends", color=TEXT_MUTED, size=12)]),
-                    padding=10,
-                    on_click=lambda e: open_sentiment_trends_dialog()
-                ),
-                ft.Container(
-                    content=ft.Row([ico("pie_chart_outline", size=16, color=TEXT_MUTED), ft.Text("Sector Reports", color=TEXT_MUTED, size=12)]),
-                    padding=10,
-                    on_click=lambda e: open_sector_reports_dialog()
-                ),
-
-                ft.Container(height=10),
-                ft.Text("SYSTEM & VALIDATION", size=9, weight="bold", color=TEXT_MUTED),
-                ft.Container(
-                    content=ft.Row([ico("verified", size=16, color=ACCENT_GREEN), ft.Text("System Validation", color="#A7F3D0", size=11.5, weight="w500")]),
-                    bgcolor="#13241B", padding=10, border_radius=6, on_click=lambda e: open_blgu_validation_dialog()
-                ),
-                ft.Container(
-                    content=ft.Row([ico("star", size=16, color=ACCENT_ORANGE), ft.Text("Intervenor Rubric Audit", color="#FDE68A", size=11.5, weight="w500")]),
-                    bgcolor="#241B13", padding=10, border_radius=6, on_click=lambda e: open_intervenor_rating_dialog(selected_case.get("case_code") if selected_case else None)
-                ),
-                ft.Container(
-                    content=ft.Row([ico("settings", size=16, color=TEXT_MUTED), ft.Text("Settings", color=TEXT_MUTED, size=12)]),
-                    padding=10,
-                    on_click=lambda e: show_toast("Settings: Multilingual Tokenizer & API Configs")
-                ),
-                ft.Container(
-                    content=ft.Row([ico("menu_book", size=16, color=TEXT_MUTED), ft.Text("Precedent Library", color=TEXT_MUTED, size=12)]),
-                    padding=10,
-                    on_click=lambda e: open_precedent_library_dialog()
-                ),
-                ft.Container(
-                    content=ft.Row([ico("person", size=16, color=TEXT_MUTED), ft.Text("Profile Settings", color=TEXT_MUTED, size=12)]),
-                    padding=10,
-                    on_click=lambda e: open_profile_settings_dialog(current_user['user_id'] if current_user else 1)
-                ),
-
-                ft.Container(expand=True),
-                ft.Container(
-                    content=ft.Row([
-                        make_user_avatar(current_user, radius=16, bgcolor=ACCENT_BLUE),
-                        ft.Column([
-                            ft.Text(current_user.get('full_name') or current_user.get('username') or 'Kap. Cruz', size=12, weight="bold", color="white"),
-                            ft.Text(current_user.get('designation') or 'Barangay Captain', size=9, color=TEXT_MUTED)
-                        ], spacing=0)
-                    ]),
-                    padding=8, bgcolor=CARD_BG, border_radius=8
-                ),
-                ft.Container(height=4),
-                ft.Container(
-                    content=ft.Row([
-                        ico("logout", size=14, color=TEXT_MUTED),
-                        ft.Text("Exit to Portal Gateway", size=11, color=TEXT_MUTED)
-                    ], spacing=6, alignment=ft.MainAxisAlignment.CENTER),
-                    padding=8,
-                    border=ft.Border.all(1, CARD_BORDER),
-                    border_radius=6,
-                    on_click=lambda e: set_active_view("gateway")
+        def open_audit_log_dialog():
+            logs = database.get_audit_logs(50)
+            items = []
+            for log in logs:
+                items.append(
+                    ft.Container(
+                        padding=8, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=6,
+                        content=ft.Column([
+                            ft.Row([
+                                ft.Text(log.get("action", "event"), size=ui(12), weight="bold", color=TEXT_DARK),
+                                ft.Text(str(log.get("created_at", "")).replace("T", " "), size=ui(10.5), color=TEXT_MUTED),
+                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                            ft.Text(
+                                f"Actor: {log.get('actor') or 'system'} · {log.get('entity_type')} #{log.get('entity_id') or '—'}",
+                                size=ui(11), color=ACCENT_BLUE,
+                            ),
+                        ], spacing=2),
+                    )
                 )
-            ])
+            if not items:
+                items = [ft.Text("No audit records yet.", color=TEXT_MUTED)]
+            audit_dlg = ft.AlertDialog(
+                title=ft.Row([ico("history", size=ui(23), color=ACCENT_BLUE), ft.Text("Audit Log", size=ui(17), weight="bold", color=TEXT_DARK)], spacing=8),
+                content=ft.Container(width=560, height=420, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=6)),
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(audit_dlg))],
+            )
+            open_dialog(audit_dlg)
+
+        def open_user_management_dialog():
+            if not is_current_super_admin():
+                show_toast("Super Admin access is required to manage staff accounts.")
+                return
+
+            users = database.list_users()
+            user_items = []
+
+            def toggle_user(user_id, currently_active):
+                current_id = int((session_user.get("user") or {}).get("id") or 0)
+                if int(user_id) == current_id and currently_active:
+                    show_toast("You cannot disable your own signed-in account.")
+                    return
+                try:
+                    database.set_user_active(
+                        int(user_id),
+                        not bool(currently_active),
+                        actor=current_admin_name(),
+                    )
+                    close_dialog(users_dlg)
+                    show_toast("Staff account status updated.")
+                    open_user_management_dialog()
+                except Exception as exc:
+                    show_toast(str(exc))
+
+            for u in users:
+                status_text = "Active" if u.get("is_active") else "Disabled"
+                super_badge = (
+                    ft.Container(
+                        content=ft.Text("SUPER ADMIN", size=ui(8), weight="bold", color="white"),
+                        bgcolor=ACCENT_BLUE,
+                        padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+                        border_radius=5,
+                    )
+                    if u.get("is_super_admin")
+                    else ft.Container()
+                )
+
+                user_items.append(
+                    ft.Container(
+                        padding=8,
+                        bgcolor=SURFACE_ALT,
+                        border=make_border(CARD_BORDER),
+                        border_radius=6,
+                        content=ft.ResponsiveRow(
+                            controls=[
+                                ft.Container(
+                                    col={"xs": 12, "sm": 7},
+                                    content=ft.Column([
+                                        ft.Row([
+                                            ft.Text(
+                                                u.get("display_name") or u.get("username"),
+                                                size=ui(12),
+                                                weight="bold",
+                                                color=TEXT_DARK,
+                                            ),
+                                            super_badge,
+                                        ], spacing=6),
+                                        ft.Text(
+                                            f"@{u.get('username')} · {str(u.get('role') or '').title()}",
+                                            size=ui(10.5),
+                                            color=TEXT_MUTED,
+                                        ),
+                                    ], spacing=1),
+                                ),
+                                ft.Container(
+                                    col={"xs": 12, "sm": 5},
+                                    content=ft.Row([
+                                        ft.Text(
+                                            status_text,
+                                            size=ui(10.5),
+                                            weight="bold",
+                                            color=ACCENT_GREEN if u.get("is_active") else ACCENT_RED,
+                                        ),
+                                        ft.Button(
+                                            "Disable" if u.get("is_active") else "Enable",
+                                            on_click=lambda e, uid=u["id"], active=bool(u.get("is_active")): toggle_user(uid, active),
+                                            disabled=int(u["id"]) == int((session_user.get("user") or {}).get("id") or 0),
+                                        ),
+                                    ], spacing=6, alignment=ft.MainAxisAlignment.END),
+                                ),
+                            ],
+                            spacing=6,
+                            run_spacing=6,
+                        ),
+                    )
+                )
+
+            username = ft.TextField(label="Username", width=250)
+            display_name = ft.TextField(label="Display name", width=250)
+            role = ft.Dropdown(
+                label="Role",
+                value="officer",
+                width=250,
+                options=[
+                    ft.dropdown.Option("admin"),
+                    ft.dropdown.Option("officer"),
+                    ft.dropdown.Option("evaluator"),
+                ],
+            )
+            password = ft.TextField(
+                label="Password (8+ characters)",
+                password=True,
+                can_reveal_password=True,
+                width=250,
+            )
+            grant_super = ft.Checkbox(
+                label="Grant Super Admin privileges",
+                value=False,
+            )
+            error_text = ft.Text("", color=ACCENT_RED, size=ui(11))
+
+            def sync_super_role(e):
+                if grant_super.value:
+                    role.value = "admin"
+                    page.update()
+
+            grant_super.on_change = sync_super_role
+
+            def save_user(e):
+                try:
+                    database.create_or_update_user(
+                        (username.value or "").strip(),
+                        password.value or "",
+                        role=role.value or "officer",
+                        display_name=(display_name.value or username.value or "").strip(),
+                        actor=current_admin_name(),
+                        is_super_admin=bool(grant_super.value),
+                    )
+                    close_dialog(users_dlg)
+                    show_toast("Staff account saved.")
+                    open_user_management_dialog()
+                except Exception as exc:
+                    error_text.value = str(exc)
+                    page.update()
+
+            users_dlg = ft.AlertDialog(
+                title=ft.Row([
+                    ico("admin_panel_settings", size=ui(23), color=ACCENT_BLUE),
+                    ft.Text("Super Admin · Staff & Access Control", size=ui(17), weight="bold", color=TEXT_DARK),
+                ], spacing=8),
+                content=ft.Container(
+                    width=680,
+                    height=520,
+                    content=ft.Column([
+                        ft.Text(
+                            "Only a Super Admin can create, reset, promote, or disable staff accounts.",
+                            size=ui(11.5),
+                            color=TEXT_MUTED,
+                        ),
+                        ft.Text("ACTIVE / REGISTERED USERS", size=ui(11), weight="bold", color=TEXT_MUTED),
+                        ft.Column(
+                            user_items or [ft.Text("No users yet.", color=TEXT_MUTED)],
+                            spacing=5,
+                            scroll=ft.ScrollMode.AUTO,
+                            height=220,
+                        ),
+                        ft.Divider(color=CARD_BORDER, height=ui(10)),
+                        ft.Text("CREATE / RESET STAFF ACCOUNT", size=ui(11), weight="bold", color=TEXT_MUTED),
+                        ft.ResponsiveRow(
+                            controls=[
+                                ft.Container(col={"xs": 12, "sm": 6}, content=username),
+                                ft.Container(col={"xs": 12, "sm": 6}, content=display_name),
+                                ft.Container(col={"xs": 12, "sm": 6}, content=role),
+                                ft.Container(col={"xs": 12, "sm": 6}, content=password),
+                                ft.Container(col={"xs": 12}, content=grant_super),
+                            ],
+                            spacing=8,
+                            run_spacing=8,
+                        ),
+                        error_text,
+                    ], spacing=7, scroll=ft.ScrollMode.AUTO),
+                ),
+                actions=[
+                    ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(users_dlg)),
+                    ft.Button(content=ft.Text("Save Account", size=ui(14.5)), bgcolor=ACCENT_BLUE, color="white", on_click=save_user),
+                ],
+            )
+            open_dialog(users_dlg)
+
+
+        def open_super_admin_console():
+            if not is_current_super_admin():
+                show_toast("Super Admin access is required.")
+                return
+
+            staff = database.list_users()
+            active_staff = [
+                u for u in staff
+                if u.get("is_active") and u.get("role") in ("admin", "officer", "evaluator")
+            ]
+            super_admins = [
+                u for u in staff
+                if u.get("is_active") and u.get("is_super_admin")
+            ]
+
+            console_dlg = ft.AlertDialog(
+                title=ft.Row([
+                    ico("admin_panel_settings", size=ui(24), color=ACCENT_BLUE),
+                    ft.Text("Super Admin Console", size=ui(18), weight="bold", color=TEXT_DARK),
+                ], spacing=8),
+                content=ft.Container(
+                    width=520,
+                    content=ft.Column([
+                        ft.Text(
+                            "Security, staff access, and system oversight.",
+                            size=ui(12),
+                            color=TEXT_MUTED,
+                        ),
+                        ft.Divider(color=CARD_BORDER),
+                        ft.ListTile(
+                            leading=ico("verified_user", color=ACCENT_BLUE),
+                            title=ft.Text("Active Super Admins"),
+                            subtitle=ft.Text(str(len(super_admins))),
+                        ),
+                        ft.ListTile(
+                            leading=ico("groups", color=ACCENT_GREEN),
+                            title=ft.Text("Active Staff Accounts"),
+                            subtitle=ft.Text(str(len(active_staff))),
+                        ),
+                        ft.ListTile(
+                            leading=ico("history", color=ACCENT_ORANGE),
+                            title=ft.Text("Audit Trail"),
+                            subtitle=ft.Text("Review privileged and workflow actions"),
+                        ),
+                        ft.Container(
+                            padding=10,
+                            bgcolor=SOFT_BLUE,
+                            border_radius=8,
+                            content=ft.Text(
+                                "Super Admin privileges are reserved for account/security administration. "
+                                "Complaint workflow remains available to normal Admin and Officer accounts.",
+                                size=ui(11),
+                                color=TEXT_MUTED,
+                            ),
+                        ),
+                    ], spacing=4, tight=True),
+                ),
+                actions=[
+                    ft.TextButton(
+                        content=ft.Text("Audit Log", size=ui(13.5)),
+                        on_click=lambda e: (
+                            close_dialog(console_dlg),
+                            open_audit_log_dialog(),
+                        ),
+                    ),
+                    ft.TextButton(
+                        content=ft.Text("Manage Staff", size=ui(13.5)),
+                        on_click=lambda e: (
+                            close_dialog(console_dlg),
+                            open_user_management_dialog(),
+                        ),
+                    ),
+                    ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(console_dlg)),
+                ],
+            )
+            open_dialog(console_dlg)
+
+        def open_admin_settings_dialog():
+            conn = get_db()
+            try:
+                complaint_count = conn.execute("SELECT COUNT(*) FROM complaints").fetchone()[0]
+                user_count = conn.execute("SELECT COUNT(*) FROM users WHERE is_active=1").fetchone()[0]
+                audit_count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+                integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            finally:
+                conn.close()
+
+            transformer_state = (
+                f"Loaded ({ir.transformer_name})" if ir.transformer_multitask or ir.transformer_sector_model is not None
+                else ("Loading in background" if LOAD_DEEP_TRANSFORMER else "Disabled")
+            )
+            edge_models = ", ".join([
+                name for name, model in [
+                    ("Sector", ir.sector_model), ("Priority", ir.priority_model),
+                    ("Sentiment", ir.sentiment_model), ("Language", ir.language_model),
+                ] if model is not None
+            ]) or "Rule-based fallback active"
+
+            settings_dlg = ft.AlertDialog(
+                title=ft.Row([ico("settings", size=ui(23), color=ACCENT_BLUE), ft.Text("Barangay Decision Support System Settings", size=ui(17), weight="bold", color=TEXT_DARK)], spacing=8),
+                content=ft.Container(
+                    width=560, height=430,
+                    content=ft.Column([
+                        ft.Text("SYSTEM STATUS", size=ui(11), weight="bold", color=TEXT_MUTED),
+                        ft.ListTile(leading=ico("storage", color=ACCENT_GREEN), title=ft.Text("Database"), subtitle=ft.Text(f"SQLite · {complaint_count} complaints · integrity: {integrity}")),
+                        ft.ListTile(leading=ico("people", color=ACCENT_BLUE), title=ft.Text("Active staff users"), subtitle=ft.Text(str(user_count))),
+                        ft.ListTile(leading=ico("history", color=ACCENT_ORANGE), title=ft.Text("Audit records"), subtitle=ft.Text(str(audit_count))),
+                        ft.Divider(color=CARD_BORDER),
+                        ft.Text("AI & RAG", size=ui(11), weight="bold", color=TEXT_MUTED),
+                        ft.ListTile(leading=ico("psychology", color=ACCENT_BLUE), title=ft.Text("Production classifiers"), subtitle=ft.Text(edge_models)),
+                        ft.ListTile(leading=ico("memory", color=ACCENT_ORANGE), title=ft.Text("Deep transformer runtime"), subtitle=ft.Text(transformer_state)),
+                        ft.ListTile(
+                            leading=ico("menu_book", color=ACCENT_GREEN),
+                            title=ft.Text("RAG service"),
+                            subtitle=ft.Text(
+                                "LlamaIndex + local Llama 3"
+                                if query_engine is not None
+                                else "Chroma/BGE-M3 retrieval + template SOP (Llama 3 not connected)"
+                            ),
+                        ),
+                        ft.Divider(color=CARD_BORDER),
+                        ft.Text(f"Signed in as: {current_admin_name()}", size=ui(11.5), color=ACCENT_GREEN, weight="bold"),
+                    ], scroll=ft.ScrollMode.AUTO, spacing=3),
+                ),
+                actions=(
+                    [
+                        ft.TextButton(
+                        content=ft.Text("Audit Log", size=ui(13.5)),
+                            on_click=lambda e: (
+                                close_dialog(settings_dlg),
+                                open_audit_log_dialog(),
+                            ),
+                        ),
+                        ft.TextButton(
+                        content=ft.Text("Manage Staff", size=ui(13.5)),
+                            on_click=lambda e: (
+                                close_dialog(settings_dlg),
+                                open_user_management_dialog(),
+                            ),
+                        ),
+                    ]
+                    if is_current_super_admin()
+                    else []
+                ) + [
+                    ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(settings_dlg)),
+                ],
+            )
+            open_dialog(settings_dlg)
+
+        def logout_admin():
+            session_user["user"] = None
+            admin_notification_state.update(
+                {
+                    "initialized": False,
+                    "last_seen_id": 0,
+                    "popup_open": False,
+                    "unread": 0,
+                }
+            )
+            admin_tab_state.update(
+                {"value": "dashboard", "selected_case_code": None}
+            )
+            admin_queue_state.update(
+                {
+                    "search": "",
+                    "sector": "All Sectors",
+                    "sort": "Sector (A-Z)",
+                }
+            )
+            show_toast("Signed out of the Admin Dashboard.")
+            set_active_view("gateway")
+
+        # ------------------------------------------------------------------
+        # SSS-inspired administrative portal shell
+        # ------------------------------------------------------------------
+        def go_admin_tab(tab_name, case=None):
+            admin_tab_state["value"] = tab_name
+            if case is not None:
+                admin_tab_state["selected_case_code"] = case.get("case_code")
+            set_active_view("admin")
+
+        def admin_nav_item(icon_name, label, handler, active=False, badge=None):
+            parts = [
+                ico(icon_name, size=ui(18), color=ACCENT_BLUE if active else TEXT_SECONDARY),
+                ft.Text(
+                    label,
+                    size=ui(14.5),
+                    weight="bold" if active else "normal",
+                    color=ACCENT_BLUE if active else TEXT_SECONDARY,
+                ),
+            ]
+            if badge is not None:
+                parts.append(
+                    ft.Container(
+                        content=ft.Text(str(badge), size=ui(10.5), color="white", weight="bold"),
+                        bgcolor=ACCENT_RED,
+                        padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+                        border_radius=10,
+                    )
+                )
+            return ft.Container(
+                padding=ft.Padding.symmetric(horizontal=16, vertical=12),
+                bgcolor=SOFT_BLUE if active else HEADER_BG,
+                border_radius=8,
+                ink=True,
+                content=ft.Row(parts, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                on_click=handler,
+            )
+
+        admin_top_header = ft.Container(
+            bgcolor=HEADER_BG,
+            border=ft.Border.only(bottom=ft.BorderSide(1, CARD_BORDER)),
+            padding=ft.Padding.symmetric(horizontal=22, vertical=14),
+            content=ft.ResponsiveRow(
+                controls=[
+                    ft.Container(
+                        col={"xs": 12, "sm": 7},
+                        content=ft.Row([
+                            ft.Container(
+                                width=ui(50), height=ui(50), bgcolor=ACCENT_BLUE, border_radius=10,
+                                alignment=ft.Alignment.CENTER,
+                                content=ico("account_balance", size=ui(24), color="white"),
+                            ),
+                            ft.Column([
+                                ft.Text("Barangay Decision Support System", size=ui(24), weight="bold", color=ACCENT_BLUE),
+                                ft.Text("Barangay Administrative Decision Support Portal", size=ui(13), color=TEXT_MUTED),
+                            ], spacing=1, expand=True),
+                        ], spacing=13),
+                    ),
+                    ft.Container(
+                        col={"xs": 12, "sm": 5},
+                        content=ft.Row([
+                            ft.IconButton(
+                                icon_size=ui(23),
+                                icon=ft.Icons.LIGHT_MODE_OUTLINED if dark_mode else ft.Icons.DARK_MODE_OUTLINED,
+                                icon_color=ACCENT_BLUE,
+                                tooltip="Switch to light mode" if dark_mode else "Switch to dark mode",
+                                on_click=lambda e: toggle_portal_theme("admin"),
+                            ),
+                            ft.Container(
+                                border_radius=8, padding=ft.Padding.symmetric(horizontal=6, vertical=4),
+                                on_click=lambda e: open_profile_dialog("admin"),
+                                content=ft.Row([
+                                    ft.Column([
+                                        ft.Text(current_admin_name(), size=ui(14), weight="bold", color=TEXT_DARK),
+                                        ft.Text(current_admin_role_label(), size=ui(12), color=TEXT_MUTED),
+                                    ], spacing=0, horizontal_alignment=ft.CrossAxisAlignment.END),
+                                    _profile_avatar("admin", radius=ui(18), accent=ACCENT_BLUE, bg=SOFT_BLUE),
+                                ], spacing=9),
+                            ),
+                        ], spacing=6, alignment=ft.MainAxisAlignment.END),
+                    ),
+                ],
+                spacing=8, run_spacing=6,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
         )
 
-        def create_kpi_card(title, value, subtext, sub_color=TEXT_MUTED):
-            return ft.Container(
-                expand=True, bgcolor=CARD_BG, border=make_border(CARD_BORDER),
-                border_radius=8, padding=12,
-                content=ft.Column([
-                    ft.Text(title, size=9.5, weight="bold", color=TEXT_MUTED),
-                    ft.Text(value, size=24, weight="bold", color="white"),
-                    ft.Text(subtext, size=9.5, color=sub_color)
-                ], spacing=2)
-            )
+        active_admin_tab = admin_tab_state.get("value", "dashboard")
 
-        # 4 KPI Summary Cards matching Figure 2
-        kpi_row = ft.Row([
-            create_kpi_card("TOTAL COMPLAINTS", str(kpis["total"] or "248"), "All-time submissions", ACCENT_GREEN),
-            create_kpi_card("URGENT / HIGH PRIORITY", str(kpis["urgent_high"] or "31"), "Require immediate review", ACCENT_RED),
-            create_kpi_card("AVG. SENTIMENT SCORE", f"{kpis['avg_score']:.2f}", "Across all cases", ACCENT_ORANGE),
-            create_kpi_card("MODEL CONFIDENCE", kpis.get("avg_conf", "90.6%"), "Average NLP triage confidence", ACCENT_GREEN),
-        ], spacing=12)
+        admin_nav_controls = [
+            admin_nav_item(
+                "dashboard_outlined",
+                "Dashboard",
+                lambda e: go_admin_tab("dashboard"),
+                active=active_admin_tab == "dashboard",
+            ),
+            admin_nav_item(
+                "queue_outlined",
+                "Case Queue",
+                lambda e: go_admin_tab("case_queue"),
+                active=active_admin_tab == "case_queue",
+                badge=len(active_cases),
+            ),
+            admin_nav_item(
+                "fact_check_outlined",
+                "Case Review",
+                lambda e: go_admin_tab("case_review"),
+                active=active_admin_tab == "case_review",
+            ),
+            admin_nav_item(
+                "show_chart",
+                "Sentiment Trend",
+                lambda e: go_admin_tab("sentiment"),
+                active=active_admin_tab == "sentiment",
+            ),
+            admin_nav_item(
+                "forum_outlined",
+                "Feedback Logs",
+                lambda e: go_admin_tab("feedback_logs"),
+                active=active_admin_tab == "feedback_logs",
+            ),
+            admin_nav_item(
+                "pie_chart_outline",
+                "Sector Reports",
+                lambda e: go_admin_tab("sector_reports"),
+                active=active_admin_tab == "sector_reports",
+            ),
+            admin_nav_item(
+                "menu_book_outlined",
+                "Precedents",
+                lambda e: go_admin_tab("precedents"),
+                active=active_admin_tab == "precedents",
+            ),
+            admin_nav_item(
+                "verified_outlined",
+                "Validation",
+                lambda e: go_admin_tab("validation"),
+                active=active_admin_tab == "validation",
+            ),
+        ]
 
-        day_columns = []
-        for d in trend_days:
-            is_spike = d["spike"]
-            bar_color = ACCENT_RED if is_spike else (ACCENT_ORANGE if d["neg_h"] > 50 else "#3B82F6")
-            bg_col = "#38181E" if is_spike else "#131A26"
-            border_col = ACCENT_RED if is_spike else "#1F2A3D"
-
-            day_columns.append(
-                ft.Container(
-                    expand=True,
-                    bgcolor=bg_col,
-                    border=make_border(border_col),
-                    border_radius=6,
-                    padding=ft.Padding.only(left=4, right=4, top=6, bottom=6),
-                    content=ft.Column([
-                        ft.Container(
-                            content=ft.Text("SPIKE" if is_spike else d["score"], size=8, weight="bold", color="white"),
-                            bgcolor=ACCENT_RED if is_spike else "#1E2638",
-                            padding=ft.Padding.only(left=4, right=4, top=2, bottom=2),
-                            border_radius=4,
-                            alignment=ft.Alignment.CENTER
-                        ),
-                        ft.Container(height=4),
-                        ft.Container(
-                            height=70,
-                            alignment=ft.Alignment.BOTTOM_CENTER,
-                            content=ft.Container(
-                                width=18,
-                                height=d["neg_h"] * 0.7,
-                                bgcolor=bar_color,
-                                border_radius=ft.BorderRadius.only(top_left=4, top_right=4),
-                            )
-                        ),
-                        ft.Text(d["day"], size=10, weight="bold" if is_spike else "normal", color="white" if is_spike else TEXT_MUTED, text_align=ft.TextAlign.CENTER)
-                    ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=2)
+        if is_current_super_admin():
+            admin_nav_controls.append(
+                admin_nav_item(
+                    "admin_panel_settings_outlined",
+                    "Super Admin",
+                    lambda e: go_admin_tab("super_admin"),
+                    active=active_admin_tab == "super_admin",
                 )
             )
+
+        admin_nav_controls.extend([
+            admin_nav_item(
+                "settings_outlined",
+                "Settings",
+                lambda e: go_admin_tab("settings"),
+                active=active_admin_tab == "settings",
+            ),
+            admin_nav_item("public", "Resident Portal", lambda e: set_active_view("resident")),
+            admin_nav_item("logout", "Sign Out", lambda e: logout_admin()),
+        ])
+
+        admin_nav_bar = ft.Container(
+            bgcolor=HEADER_BG,
+            border=ft.Border.only(bottom=ft.BorderSide(1, CARD_BORDER)),
+            padding=ft.Padding.symmetric(horizontal=16, vertical=8),
+            content=ft.Row(
+                admin_nav_controls,
+                spacing=5,
+                scroll=ft.ScrollMode.AUTO,
+            ),
+        )
+
+        def create_kpi_card(title, value, subtext, icon_name):
+            return ft.Container(
+                col={"xs": 12, "sm": 6, "lg": 3},
+                bgcolor=CARD_BG,
+                border=make_border(CARD_BORDER),
+                border_radius=12,
+                padding=24,
+                content=ft.Row([
+                    ft.Container(
+                        width=ui(50), height=ui(50),
+                        bgcolor=SOFT_BLUE, border_radius=10,
+                        alignment=ft.Alignment.CENTER,
+                        content=ico(icon_name, size=ui(24), color=ACCENT_BLUE),
+                    ),
+                    ft.Column([
+                        ft.Text(title, size=ui(12.5), weight="bold", color=TEXT_MUTED),
+                        ft.Text(value, size=ui(31), weight="bold", color=TEXT_DARK),
+                        ft.Text(subtext, size=ui(11.5), color=TEXT_MUTED),
+                    ], spacing=2, expand=True),
+                ], spacing=12),
+            )
+
+        kpi_row = ft.ResponsiveRow([
+            create_kpi_card("TOTAL COMPLAINTS", str(kpis["total"]), "All-time submissions", "assignment_outlined"),
+            create_kpi_card("URGENT / HIGH", str(kpis["urgent_high"]), "Require priority review", "priority_high"),
+            create_kpi_card("AVG. SENTIMENT", f"{kpis['avg_score']:.2f}", "Across recorded cases", "insights_outlined"),
+            create_kpi_card("MODEL CONFIDENCE", kpis.get("avg_conf", "—"), "Average triage confidence", "verified_outlined"),
+        ], spacing=16, run_spacing=16)
+
+        workflow_count_controls = {}
+
+        def workflow_card(title, count, subtitle, icon_name, handler):
+            count_text = ft.Text(str(count), size=ui(22), weight="bold", color=ACCENT_BLUE)
+            workflow_count_controls[title] = count_text
+            return ft.Container(
+                col={"xs": 12, "sm": 6, "lg": 3}, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=12, padding=16, on_click=handler,
+                animate=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
+                content=ft.Row([
+                    ft.Container(
+                        width=ui(44), height=ui(44), bgcolor=SOFT_BLUE, border_radius=9, alignment=ft.Alignment.CENTER,
+                        content=ico(icon_name, size=ui(20), color=ACCENT_BLUE),
+                    ),
+                    ft.Column([
+                        ft.Text(title, size=ui(11), weight="bold", color=TEXT_DARK),
+                        count_text,
+                        ft.Text(subtitle, size=ui(10), color=TEXT_MUTED),
+                    ], spacing=0, expand=True),
+                ], spacing=8),
+            )
+
+        workflow_row = ft.ResponsiveRow([
+            workflow_card("ACTIVE", len(active_cases), "Awaiting action", "inbox_outlined", lambda e: go_admin_tab("case_queue")),
+            workflow_card("ASSIGNED", len(assigned_cases), "Approved / assigned work", "assignment_ind_outlined", lambda e: open_workflow_task_dialog("Assigned")),
+            workflow_card("ESCALATED", len(escalated_cases), "Priority review", "north_east", lambda e: open_workflow_task_dialog("Escalated")),
+            workflow_card("RESOLVED", len(resolved_cases), "Completed cases", "task_alt", lambda e: open_workflow_task_dialog("Resolved")),
+        ], spacing=14, run_spacing=14)
+
+        live_refresh_text = ft.Text(
+            f"Live · {datetime.now().strftime('%I:%M:%S %p')}",
+            size=ui(11), color=ACCENT_BLUE,
+        )
+
+        def build_sentiment_graph_content():
+            fresh_days, fresh_warning = compute_sentiment_trends()
+            day_columns = []
+            for d in fresh_days:
+                is_spike = d["spike"]
+                bar_color = ACCENT_RED if is_spike else ACCENT_BLUE
+                day_columns.append(
+                    ft.Container(
+                        width=ui(108), bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=9, padding=10,
+                        content=ft.Column([
+                            ft.Text(d["score"], size=ui(10), weight="bold", color=ACCENT_RED if is_spike else TEXT_MUTED),
+                            ft.Container(
+                                height=92, alignment=ft.Alignment.BOTTOM_CENTER,
+                                content=ft.Container(
+                                    width=ui(18), height=max(8, d["neg_h"] * 0.65), bgcolor=bar_color,
+                                    border_radius=ft.BorderRadius.only(top_left=4, top_right=4),
+                                ),
+                            ),
+                            ft.Text(d["day"], size=ui(11), color=TEXT_DARK, text_align=ft.TextAlign.CENTER),
+                        ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=2),
+                    )
+                )
+            live_refresh_text.value = f"Live · {datetime.now().strftime('%I:%M:%S %p')}"
+            return ft.Column([
+                ft.Row([
+                    ft.Column([
+                        ft.Text("Sentiment Trend", size=ui(16), weight="bold", color=TEXT_DARK),
+                        ft.Text("Past 7 reporting days · automatically refreshes", size=ui(11), color=TEXT_MUTED),
+                    ], spacing=1),
+                    live_refresh_text,
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ft.Divider(color=CARD_BORDER, height=ui(12)),
+                ft.Row(day_columns, spacing=6, scroll=ft.ScrollMode.AUTO),
+                ft.Container(height=ui(4)),
+                ft.Container(
+                    bgcolor="#FBF6EA" if "Spike" in fresh_warning or "⚠" in fresh_warning else "#EEF7F4",
+                    border=ft.Border.all(1, "#E8D9B9" if "Spike" in fresh_warning or "⚠" in fresh_warning else "#CCE3DB"),
+                    border_radius=6, padding=8,
+                    content=ft.Text(
+                        fresh_warning.replace("⚠️ ", "").replace("✓ ", ""), size=ui(11),
+                        color=ACCENT_ORANGE if "Spike" in fresh_warning or "⚠" in fresh_warning else ACCENT_GREEN, weight="bold",
+                    ),
+                ),
+            ], spacing=6)
 
         sentiment_graph = ft.Container(
-            expand=2, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=8, padding=14,
-            content=ft.Column([
-                ft.Row([
-                    ft.Row([
-                        ico("show_chart", size=16, color=ACCENT_BLUE),
-                        ft.Text("Sentiment Trend (Past 7 Days)", size=13, weight="bold", color="white"),
-                    ], spacing=6),
-                    ft.Text("Real-time telemetry", size=10, color=ACCENT_BLUE)
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Row([
-                    ft.Row([ft.Container(width=8, height=8, bgcolor=ACCENT_RED, border_radius=4), ft.Text("Negative Severity", size=10, color=TEXT_MUTED)], spacing=4),
-                    ft.Row([ft.Container(width=8, height=8, bgcolor=ACCENT_ORANGE, border_radius=4), ft.Text("Neutral", size=10, color=TEXT_MUTED)], spacing=4),
-                    ft.Row([ft.Container(width=8, height=8, bgcolor=ACCENT_GREEN, border_radius=4), ft.Text("Positive", size=10, color=TEXT_MUTED)], spacing=4),
-                ], spacing=14),
-                ft.Container(height=2),
-                ft.Row(day_columns, spacing=6),
-                ft.Container(height=4),
-                ft.Container(
-                    content=ft.Row([
-                        ico("warning_amber" if "⚠️" in spike_warning_text else "verified", color=ACCENT_RED if "⚠️" in spike_warning_text else ACCENT_GREEN, size=15),
-                        ft.Text(spike_warning_text, size=10, color=ACCENT_RED if "⚠️" in spike_warning_text else ACCENT_GREEN, weight="bold")
-                    ], spacing=6),
-                    bgcolor="#241116" if "⚠️" in spike_warning_text else "#102A20",
-                    border=make_border("#5A1A24" if "⚠️" in spike_warning_text else "#1D4D38"),
-                    padding=8, border_radius=6
-                )
-            ], spacing=8)
+            col={"xs": 12}, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=10, padding=15,
+            content=build_sentiment_graph_content(),
         )
 
-        # Sector Breakdown (Donut + Bars) matching Table 1 (5 Sectors)
-        sector_icon_map = {
-            "Health & Sanitation": ("medical_services", ACCENT_GREEN),
-            "Public Safety": ("shield", ACCENT_RED),
-            "Public Infrastructure": ("build", ACCENT_ORANGE),
-            "Peace & Order": ("gavel", ACCENT_BLUE),
-            "Others / General": ("help_outline", TEXT_MUTED),
-            # Legacy fallbacks
-            "Safety & Peace/Order": ("shield", ACCENT_BLUE),
-            "Infrastructure": ("build", ACCENT_ORANGE),
-            "General / Others": ("help_outline", TEXT_MUTED)
-        }
-        sector_progress_rows = []
-        for s in sector_breakdown_data:
-            s_icon, s_color = sector_icon_map.get(s["sector"], ("label", TEXT_MUTED))
-            sector_progress_rows.append(
+        sector_rows = []
+        for sector in sector_breakdown_data:
+            sector_rows.append(
                 ft.Column([
                     ft.Row([
-                        ft.Row([ico(s_icon, color=s_color, size=14), ft.Text(s["sector"], size=10.5, color="white")]),
-                        ft.Text(f"{s['count']} ({s['pct']}%)", size=10.5, weight="bold", color=s_color)
+                        ft.Text(sector["sector"], size=ui(11.5), color=TEXT_DARK),
+                        ft.Text(f"{sector['count']} ({sector['pct']}%)", size=ui(11), weight="bold", color=ACCENT_BLUE),
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                    ft.ProgressBar(value=max(0.02, s["pct"] / 100.0) if s["count"] > 0 else 0.0, color=s_color, bgcolor="#1E2638", height=5)
-                ], spacing=2)
+                    ft.ProgressBar(
+                        value=sector["pct"] / 100.0 if sector["count"] else 0,
+                        color=ACCENT_BLUE, bgcolor=CARD_BORDER, height=ui(7),
+                    ),
+                ], spacing=5)
             )
 
         sector_breakdown = ft.Container(
-            expand=1, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=8, padding=14,
+            col={"xs": 12}, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=12, padding=20,
             content=ft.Column([
-                ft.Row([
-                    ico("pie_chart_outline", size=16, color=ACCENT_GREEN),
-                    ft.Text("Complaints by Sector", size=13, weight="bold", color="white")
-                ], spacing=6),
-                ft.Container(height=4),
-                ft.Container(
-                    alignment=ft.Alignment.CENTER,
-                    content=ft.Container(
-                        width=94, height=94,
-                        bgcolor="#0D131F",
-                        border=ft.Border.all(5, ACCENT_BLUE),
-                        border_radius=47,
-                        alignment=ft.Alignment.CENTER,
-                        content=ft.Column([
-                            ft.Text(str(kpis["total"] or "248"), size=18, weight="bold", color="white"),
-                            ft.Text("TOTAL", size=8, weight="bold", color=TEXT_MUTED)
-                        ], alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=0)
-                    )
-                ),
-                ft.Container(height=4),
-                ft.Column(sector_progress_rows, spacing=6)
-            ], spacing=4)
+                ft.Text("Complaints by Sector", size=ui(16), weight="bold", color=TEXT_DARK),
+                ft.Text(f"{kpis['total']} total recorded cases", size=ui(11), color=TEXT_MUTED),
+                ft.Divider(color=CARD_BORDER, height=ui(12)),
+                *sector_rows,
+            ], spacing=10),
         )
 
-        middle_row = ft.Row([sentiment_graph, sector_breakdown], spacing=12)
+        heatmap_rows = database.get_priority_heatmap()
+        max_heat = max([row[p] for row in heatmap_rows for p in ("Urgent", "High", "Medium", "Low")] or [1]) or 1
+        heat_colors = {"Urgent": "#DC2626", "High": "#F59E0B", "Medium": "#2563EB", "Low": "#059669"}
+
+        def _heat_cell(count, priority):
+            intensity = 0.18 + 0.82 * (count / max_heat) if count else 0.08
+            return ft.Container(
+                expand=True,
+                height=ui(42),
+                bgcolor=heat_colors[priority] if count else "#F1F5F9",
+                opacity=min(1.0, intensity) if count else 1,
+                border_radius=6,
+                alignment=ft.Alignment.CENTER,
+                content=ft.Text(str(count), size=ui(12), weight="bold", color="white" if count else TEXT_MUTED),
+            )
+
+        heat_header = ft.Row(
+            [ft.Container(width=ui(160), content=ft.Text("Sector / Priority", size=ui(11), weight="bold", color=TEXT_MUTED))]
+            + [ft.Container(expand=True, content=ft.Text(p, size=ui(11), weight="bold", color=heat_colors[p], text_align=ft.TextAlign.CENTER)) for p in ("Urgent", "High", "Medium", "Low")],
+        )
+        heat_body = []
+        for row in heatmap_rows:
+            heat_body.append(
+                ft.Row(
+                    [ft.Container(width=ui(160), content=ft.Text(row["sector"], size=ui(11), color=TEXT_DARK))]
+                    + [_heat_cell(row[p], p) for p in ("Urgent", "High", "Medium", "Low")],
+                    spacing=6,
+                )
+            )
+        priority_heatmap = ft.Container(
+            col={"xs": 12}, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=12, padding=20,
+            content=ft.Column([
+                ft.Text("Priority Heat Map", size=ui(16), weight="bold", color=TEXT_DARK),
+                ft.Text("Cell counts are live complaint volume by sector and urgency.", size=ui(11), color=TEXT_MUTED),
+                ft.Divider(color=CARD_BORDER, height=ui(12)),
+                heat_header,
+                *heat_body,
+            ], spacing=8),
+        )
+
+        middle_row = ft.ResponsiveRow([sentiment_graph, sector_breakdown], spacing=12, run_spacing=12)
 
         inspector_panel = ft.Container(
-            expand=1, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=8, padding=14
+            col={"xs": 12}, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=12, padding=20,
+            animate=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
         )
+        review_queue_body = ft.Column(
+            spacing=6,
+            scroll=ft.ScrollMode.AUTO,
+            height=ui(280),
+        )
+        review_queue_count = ft.Text(
+            f"Cases Awaiting Review ({len(_filter_active_cases(active_cases))})",
+            size=ui(14),
+            weight="bold",
+            color=TEXT_DARK,
+        )
+
+        def _refresh_after_case_action(clear_inspector=True):
+            if clear_inspector:
+                render_case_inspector(None)
+            try:
+                refresh_live_admin_panels()
+            except Exception:
+                page.update()
+
+        def _apply_workflow_status(case, status, note, dialog=None):
+            update_complaint_status(
+                case.get("case_code", case.get("id")),
+                status,
+                current_admin_name(),
+                note,
+            )
+            if dialog is not None:
+                close_dialog(dialog)
+            show_toast(f"Case {case.get('case_code')} updated to {status}.")
+            _refresh_after_case_action()
+
+        def open_case_history_popup(case):
+            history = database.get_case_history(case.get("case_code", case.get("id")))
+            items = []
+            for h in history:
+                items.append(ft.Container(
+                    padding=9, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=7,
+                    content=ft.Column([
+                        ft.Row([
+                            ft.Text(f"{h.get('old_status') or 'Submitted'} → {h.get('new_status')}", size=ui(12), weight="bold", color=TEXT_DARK),
+                            ft.Text(str(h.get("changed_at", "")).replace("T", " "), size=ui(10.5), color=TEXT_MUTED),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ft.Text(f"By: {h.get('changed_by') or 'system'}", size=ui(10.8), color=ACCENT_BLUE),
+                        ft.Text(h.get("notes") or "No note", size=ui(10.8), color=TEXT_MUTED),
+                    ], spacing=2),
+                ))
+            if not items:
+                items = [ft.Text("No status history yet.", color=TEXT_MUTED)]
+            dlg = ft.AlertDialog(
+                title=ft.Text(f"Case History — {case.get('case_code')}", weight="bold"),
+                content=ft.Container(width=540, height=390, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=6)),
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(dlg))],
+            )
+            open_dialog(dlg)
+
+        def open_override_dialog(case, parent_dialog=None):
+            sector_field = ft.Dropdown(
+                label="Correct sector", value=case.get("sector") or "Others / General",
+                options=[ft.dropdown.Option(x) for x in [
+                    "Health & Sanitation", "Public Safety", "Public Infrastructure",
+                    "Peace & Order", "Others / General"
+                ]], width=430,
+            )
+            sentiment_field = ft.Dropdown(
+                label="Correct sentiment", value=case.get("sentiment") or "Neutral",
+                options=[ft.dropdown.Option(x) for x in ["Negative", "Neutral", "Positive"]], width=430,
+            )
+            priority_field = ft.Dropdown(
+                label="Correct priority", value=case.get("priority") or "Medium",
+                options=[ft.dropdown.Option(x) for x in ["Low", "Medium", "High", "Urgent"]], width=430,
+            )
+            note_field = ft.TextField(
+                label="Reason for override", multiline=True, min_lines=2, max_lines=4, width=430,
+                hint_text="Explain why the automated classification is being corrected.",
+            )
+            error_text = ft.Text("", size=ui(11), color=ACCENT_RED)
+
+            def save_override(e):
+                reason = (note_field.value or "").strip()
+                if not reason:
+                    error_text.value = "Please enter the reason for the manual override."
+                    page.update()
+                    return
+                corrected = {
+                    "sector": sector_field.value,
+                    "sentiment": sentiment_field.value,
+                    "priority": priority_field.value,
+                    "score": case.get("score"),
+                    "confidence": case.get("confidence"),
+                    "model": "Manual Administrative Override",
+                    "language": case.get("language"),
+                    "tags": [],
+                }
+                try:
+                    if hasattr(database, "add_classification"):
+                        database.add_classification(case.get("case_code"), corrected, make_primary=True)
+                    else:
+                        conn = get_db()
+                        conn.execute(
+                            "UPDATE complaints SET sector=?, sentiment=?, priority=?, model=?, admin_notes=?, updated_at=? WHERE case_code=?",
+                            (sector_field.value, sentiment_field.value, priority_field.value,
+                             "Manual Administrative Override", reason, datetime.now().isoformat(timespec="seconds"), case.get("case_code")),
+                        )
+                        conn.commit()
+                        conn.close()
+                    try:
+                        if hasattr(database, "transaction") and hasattr(database, "log_audit"):
+                            with database.transaction() as conn:
+                                row = conn.execute("SELECT id FROM complaints WHERE case_code=?", (case.get("case_code"),)).fetchone()
+                                database.log_audit(
+                                    conn, actor=current_admin_name(), action="manual_override",
+                                    entity_type="complaint", entity_id=row["id"] if row else case.get("case_code"),
+                                    details={
+                                        "sector": sector_field.value,
+                                        "sentiment": sentiment_field.value,
+                                        "priority": priority_field.value,
+                                        "reason": reason,
+                                    },
+                                )
+                    except Exception:
+                        pass
+                    close_dialog(override_dlg)
+                    if parent_dialog is not None:
+                        close_dialog(parent_dialog)
+                    show_toast(f"Manual classification override saved for {case.get('case_code')}.")
+                    _refresh_after_case_action()
+                except Exception as exc:
+                    error_text.value = str(exc)
+                    page.update()
+
+            override_dlg = ft.AlertDialog(
+                title=ft.Text(f"Manual Override — {case.get('case_code')}", weight="bold"),
+                content=ft.Container(width=460, content=ft.Column([
+                    ft.Text("Correct the automated classification. The case remains in its current workflow stage.", size=ui(11.5), color=TEXT_MUTED),
+                    sector_field, sentiment_field, priority_field, note_field, error_text,
+                ], spacing=7, tight=True)),
+                actions=[
+                    ft.TextButton(content=ft.Text("Cancel", size=ui(13.5)), on_click=lambda e: close_dialog(override_dlg)),
+                    ft.Button(content=ft.Text("Save Override", size=ui(14.5)), bgcolor=ACCENT_BLUE, color="white", on_click=save_override),
+                ],
+            )
+            open_dialog(override_dlg)
+
+        def open_case_review_dialog(case):
+            priority = case.get("priority", "Medium")
+            current_status = _case_status(case)
+            p_color = ACCENT_RED if priority == "Urgent" else (ACCENT_ORANGE if priority == "High" else ACCENT_BLUE)
+
+            review_dlg = ft.AlertDialog(
+                title=ft.Row([
+                    ft.Column([
+                        ft.Text("Case Review", size=ui(17), weight="bold", color=TEXT_DARK),
+                        ft.Text(case.get("case_code", "—"), size=ui(11.5), color=ACCENT_BLUE, weight="bold"),
+                    ], spacing=1),
+                    ft.Container(
+                        content=ft.Text(current_status, size=ui(10.5), weight="bold", color="white"),
+                        bgcolor=p_color, padding=ft.Padding.symmetric(horizontal=8, vertical=3), border_radius=5,
+                    ),
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                content=ft.Container(
+                    width=650, height=430,
+                    content=ft.Column([
+                        ft.Text("Resident Feedback", size=ui(10.5), weight="bold", color=TEXT_MUTED),
+                        ft.Container(
+                            padding=11, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=7,
+                            content=ft.Text(case.get("raw_text", ""), size=ui(12), color=TEXT_DARK),
+                        ),
+                        ft.Row([
+                            ft.Text(f"Sector: {case.get('sector', 'General')}", size=ui(11.5), color=ACCENT_BLUE, weight="bold"),
+                            ft.Text(f"Sentiment: {case.get('sentiment', 'Neutral')}", size=ui(11.5), color=TEXT_DARK, weight="bold"),
+                            ft.Text(f"Priority: {priority}", size=ui(11.5), color=p_color, weight="bold"),
+                        ], spacing=12, wrap=True),
+                        make_model_votes_ui(database.list_classifications_for_case(case.get("case_code", case.get("id")))),
+                        ft.Text("Policy / Precedent", size=ui(10.5), weight="bold", color=TEXT_MUTED),
+                        ft.Container(
+                            padding=9, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=7,
+                            content=ft.Text(case.get("precedent") or "No precedent attached.", size=ui(11), color=TEXT_DARK),
+                        ),
+                        make_ragas_metrics_ui(load_ragas_metrics(case.get("case_code"))),
+                        ft.Divider(color=CARD_BORDER, height=ui(8)),
+                        ft.Text("Administrative Action", size=ui(10.5), weight="bold", color=TEXT_MUTED),
+                        ft.Row([
+                            ft.Button(content=ft.Text("Approve & Assign", size=ui(14.5)), bgcolor=ACCENT_BLUE, color="white", expand=True,
+                                      on_click=lambda e: _apply_workflow_status(case, "Assigned", "Approved and assigned to the responsible committee / office", review_dlg)),
+                            ft.OutlinedButton(content=ft.Text("Escalate", size=ui(14)), expand=True,
+                                      on_click=lambda e: _apply_workflow_status(case, "Escalated", "Escalated for priority review", review_dlg)),
+                            ft.OutlinedButton(content=ft.Text("Resolve", size=ui(14)), expand=True,
+                                      on_click=lambda e: _apply_workflow_status(case, "Resolved", "Case marked resolved by authorized staff", review_dlg)),
+                        ], spacing=6),
+                        ft.Row([
+                            ft.OutlinedButton(content=ft.Text("Override Classification", size=ui(14)), expand=True, on_click=lambda e: open_override_dialog(case, review_dlg)),
+                            ft.OutlinedButton(content=ft.Text("View History", size=ui(14)), expand=True, on_click=lambda e: open_case_history_popup(case)),
+                        ], spacing=6),
+                    ], spacing=7, scroll=ft.ScrollMode.AUTO),
+                ),
+                actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(review_dlg))],
+            )
+            open_dialog(review_dlg)
 
         def render_case_inspector(c):
             if not c:
                 inspector_panel.content = ft.Container(
                     alignment=ft.Alignment.CENTER, padding=30,
                     content=ft.Column([
-                        ico("inbox", size=32, color=TEXT_MUTED),
-                        ft.Text("No Case Selected", size=13, weight="bold", color="white"),
-                        ft.Text("Incoming complaints from residents will appear here for AI recommendation and review.", size=11, color=TEXT_MUTED, text_align=ft.TextAlign.CENTER)
-                    ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=6)
+                        ico("inbox_outlined", size=ui(30), color="#8DA0B6"),
+                        ft.Text("No Case Selected", size=ui(16), weight="bold", color=TEXT_DARK),
+                        ft.Text("Select a complaint from the queue to review its details.", size=ui(11.5), color=TEXT_MUTED, text_align=ft.TextAlign.CENTER),
+                    ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=5),
                 )
                 page.update()
                 return
@@ -2859,514 +4578,1523 @@ def main(page: ft.Page):
                 tags_list = json.loads(c["tags"]) if isinstance(c.get("tags"), str) else (c.get("tags") or [])
             except Exception:
                 tags_list = [c["tags"]] if c.get("tags") else []
-            is_urgent = c.get("priority") == "Urgent"
-            p_color = ACCENT_RED if is_urgent else (ACCENT_ORANGE if c.get("priority") == "High" else ACCENT_BLUE)
 
-            def handle_approve(_e):
-                reviewer_name = current_user.get('full_name') or current_user.get('username') or 'Admin'
-                update_complaint_status(c.get("case_code", c.get("id")), "Approved", reviewer_name)
-                show_toast(f"✓ Case {c.get('case_code')} Approved & Assigned to Bureau.")
-                set_active_view("admin")
+            priority = c.get("priority", "Medium")
+            p_color = ACCENT_RED if priority == "Urgent" else (ACCENT_ORANGE if priority == "High" else ACCENT_BLUE)
 
-            def handle_override(_e):
-                reviewer_name = current_user.get('full_name') or current_user.get('username') or 'Admin'
-                update_complaint_status(c.get("case_code", c.get("id")), "Overridden", reviewer_name)
-                show_toast(f"✎ Case {c.get('case_code')} Marked for Manual Administrative Override.")
-                set_active_view("admin")
+            def _set_case_status(status, note):
+                update_complaint_status(c.get("case_code", c.get("id")), status, current_admin_name(), note)
+                show_toast(f"Case {c.get('case_code')} updated to {status}.")
+                _refresh_after_case_action()
+
+            def handle_approve(e):
+                _set_case_status("Assigned", "Approved and assigned to the responsible committee / office")
+
+            def handle_escalate_admin(e):
+                _set_case_status("Escalated", "Escalated for priority review")
+
+            def handle_resolve(e):
+                _set_case_status("Resolved", "Case marked resolved by authorized staff")
+
+            def handle_override(e):
+                open_override_dialog(c)
+
+            def open_note_dialog(e=None):
+                note_field = ft.TextField(
+                    label="Administrative note", multiline=True, min_lines=3, max_lines=6, width=430,
+                    hint_text="Add follow-up instructions, referral details, or review notes...",
+                )
+                error_text = ft.Text("", color=ACCENT_RED, size=ui(11))
+
+                def save_note(ev):
+                    try:
+                        database.add_case_note(c.get("case_code", c.get("id")), note_field.value or "", actor=current_admin_name())
+                        close_dialog(note_dlg)
+                        show_toast("Administrative note saved.")
+                    except Exception as exc:
+                        error_text.value = str(exc)
+                        page.update()
+
+                note_dlg = ft.AlertDialog(
+                    title=ft.Text(f"Add Note — {c.get('case_code')}", weight="bold"),
+                    content=ft.Container(width=460, content=ft.Column([note_field, error_text], spacing=6, tight=True)),
+                    actions=[
+                        ft.TextButton(content=ft.Text("Cancel", size=ui(13.5)), on_click=lambda ev: close_dialog(note_dlg)),
+                        ft.Button(content=ft.Text("Save Note", size=ui(14.5)), bgcolor=ACCENT_BLUE, color="white", on_click=save_note),
+                    ],
+                )
+                open_dialog(note_dlg)
+
+            def open_history_dialog(e=None):
+                history = database.get_case_history(c.get("case_code", c.get("id")))
+                items = []
+                for h in history:
+                    items.append(
+                        ft.Container(
+                            padding=9, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=7,
+                            content=ft.Column([
+                                ft.Row([
+                                    ft.Text(f"{h.get('old_status') or 'Submitted'} → {h.get('new_status')}", size=ui(12), weight="bold", color=TEXT_DARK),
+                                    ft.Text(str(h.get("changed_at", "")).replace("T", " "), size=ui(10.5), color=TEXT_MUTED),
+                                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                                ft.Text(f"By: {h.get('changed_by') or 'system'}", size=ui(10.8), color=ACCENT_BLUE),
+                                ft.Text(h.get("notes") or "No note", size=ui(10.8), color=TEXT_MUTED),
+                            ], spacing=2),
+                        )
+                    )
+                if not items:
+                    items = [ft.Text("No status history yet.", color=TEXT_MUTED)]
+                history_dlg = ft.AlertDialog(
+                    title=ft.Text(f"Case History — {c.get('case_code')}", weight="bold"),
+                    content=ft.Container(width=540, height=390, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=6)),
+                    actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda ev: close_dialog(history_dlg))],
+                )
+                open_dialog(history_dlg)
 
             inspector_panel.content = ft.Column([
                 ft.Row([
-                    ft.Row([
-                        ico("smart_toy", size=16, color=ACCENT_BLUE),
-                        ft.Text(f"AI Assistant — Case {c.get('case_code', '—')}", size=13, weight="bold", color="white"),
-                    ], spacing=6),
+                    ft.Column([
+                        ft.Text("Case Review", size=ui(12.5), weight="bold", color=TEXT_DARK),
+                        ft.Text(c.get("case_code", "—"), size=ui(11.5), color=ACCENT_BLUE, weight="bold"),
+                    ], spacing=1),
                     ft.Container(
-                        content=ft.Text(c.get('priority', 'Normal'), size=9, color="white", weight="bold"),
-                        bgcolor=p_color,
-                        padding=ft.Padding.only(left=8, right=8, top=3, bottom=3), border_radius=4
-                    )
+                        content=ft.Text(priority, size=ui(10.5), color="white", weight="bold"),
+                        bgcolor=p_color, padding=ft.Padding.symmetric(horizontal=8, vertical=3), border_radius=5,
+                    ),
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Divider(color=CARD_BORDER, height=10),
-
-                ft.Text("RESIDENT FEEDBACK (RAW TEXT)", size=9, weight="bold", color=TEXT_MUTED),
+                ft.Divider(color=CARD_BORDER, height=ui(10)),
+                ft.Text("Resident Feedback", size=ui(10.5), weight="bold", color=TEXT_MUTED),
                 ft.Container(
-                    content=ft.Text(f'"{c.get("raw_text", "")}"', size=11, color="white", italic=True),
-                    bgcolor="#0E131F", border=make_border("#1E2638"), padding=10, border_radius=6
+                    content=ft.Text(c.get("raw_text", ""), size=ui(12), color=TEXT_DARK),
+                    bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), padding=10, border_radius=7,
                 ),
-
-                ft.Container(height=2),
-                ft.Text("AI CLASSIFICATION", size=9, weight="bold", color=TEXT_MUTED),
+                ft.Text("Classification Summary", size=ui(10.5), weight="bold", color=TEXT_MUTED),
                 ft.Row([
-                    ft.Text(f"Sector: {c.get('sector', 'General')}", size=11, color=ACCENT_BLUE, weight="bold"),
-                    ft.Text(f"Sentiment: {c.get('sentiment', 'Neutral')} ({c.get('score', 0.0)})", size=11, color=ACCENT_RED if float(c.get('score', 0)) < -0.5 else ACCENT_ORANGE, weight="bold")
+                    ft.Text(f"Sector: {c.get('sector', 'General')}", size=ui(11.5), color=ACCENT_BLUE, weight="bold"),
+                    ft.Text(f"Sentiment: {c.get('sentiment', 'Neutral')}", size=ui(11.5), color=ACCENT_RED if float(c.get('score', 0) or 0) < -0.5 else TEXT_DARK, weight="bold"),
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Text(f"Model: {c.get('model', 'XLM-RoBERTa')} · Confidence: {c.get('confidence', '94.2%')}", size=10, color=TEXT_MUTED),
-
+                ft.Text(f"Confidence: {c.get('confidence', '—')} · Model: {c.get('model', 'Production classifier')}", size=ui(10.8), color=TEXT_MUTED),
+                make_model_votes_ui(database.list_classifications_for_case(c.get("case_code", c.get("id")))),
                 ft.Row([
-                    ft.Container(content=ft.Text(t, size=9, color=TEXT_MUTED), bgcolor="#1E2638", padding=ft.Padding.only(left=6, right=6, top=2, bottom=2), border_radius=4)
-                    for t in tags_list
-                ], spacing=4),
-
-                ft.Container(height=2),
-                ft.Text("RECOMMENDED PRECEDENT & POLICY", size=9, weight="bold", color=TEXT_MUTED),
+                    ft.Container(content=ft.Text(tag, size=ui(10), color=TEXT_SECONDARY), bgcolor=SOFT_BLUE, padding=ft.Padding.symmetric(horizontal=5, vertical=2), border_radius=4)
+                    for tag in tags_list[:4]
+                ], spacing=4, wrap=True),
+                ft.Text("Policy / Precedent", size=ui(10.5), weight="bold", color=TEXT_MUTED),
                 ft.Container(
-                    content=ft.Text(c.get("precedent", "Similar case: #FC-063 (Nov 2025) Resolved in coordination with CENRO within 3 days. Refer to Ordinance 2023-07 (Solid Waste Management)."), size=10, color="#E2E8F0"),
-                    bgcolor="#0E131F", border=make_border("#1E2638"), padding=10, border_radius=6
+                    content=ft.Text(c.get("precedent", "No precedent attached."), size=ui(11), color=TEXT_DARK),
+                    bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), padding=9, border_radius=7,
                 ),
-
-                ft.Container(
-                    content=ft.Row([
-                        ft.OutlinedButton(
-                            content=ft.Row([ico("star", size=13, color="#F59E0B"), ft.Text("Rate AI Accuracy (Intervenor Rubric)", size=11, color="white", weight="bold")], spacing=4),
-                            on_click=lambda e, code=c.get("case_code"): open_intervenor_rating_dialog(code)
-                        )
-                    ], alignment=ft.MainAxisAlignment.CENTER),
-                    padding=ft.Padding.only(top=4, bottom=4)
-                ),
-
-                ft.Container(height=4),
+                make_ragas_metrics_ui(load_ragas_metrics(c.get("case_code"))),
                 ft.Row([
-                    ft.Button("✓ Approve & Assign", color="white", bgcolor=ACCENT_GREEN, expand=True, on_click=handle_approve),
-                    ft.Button("✎ Override", expand=True, on_click=handle_override)
-                ], spacing=8)
-            ], spacing=5)
+                    ft.Button(content=ft.Text("Approve & Assign", size=ui(14.5)), bgcolor=ACCENT_BLUE, color="white", expand=True, on_click=handle_approve),
+                    ft.OutlinedButton(content=ft.Text("Escalate", size=ui(14)), expand=True, on_click=handle_escalate_admin),
+                ], spacing=6),
+                ft.Row([
+                    ft.OutlinedButton(content=ft.Text("Resolve", size=ui(14)), expand=True, on_click=handle_resolve),
+                    ft.OutlinedButton(content=ft.Text("Override", size=ui(14)), expand=True, on_click=handle_override),
+                ], spacing=6),
+                ft.Row([
+                    ft.TextButton(content=ft.Text("Add Note", size=ui(13.5)), on_click=open_note_dialog),
+                    ft.TextButton(content=ft.Text("View History", size=ui(13.5)), on_click=open_history_dialog),
+                    ft.TextButton(content=ft.Text("Evaluate", size=ui(13.5)), on_click=lambda e, code=c.get("case_code"): open_intervenor_rating_dialog(code)),
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+            ], spacing=6, scroll=ft.ScrollMode.AUTO)
             page.update()
 
         render_case_inspector(selected_case)
 
-        table_rows = []
-        for c in all_cases[:10]:
-            snippet = c["raw_text"][:28] + "..." if len(c["raw_text"]) > 28 else c["raw_text"]
-            is_urg = c.get("priority") == "Urgent"
-            p_bg = ACCENT_RED if is_urg else (ACCENT_ORANGE if c.get("priority") == "High" else ACCENT_BLUE)
-            score_val = float(c.get("score", 0))
-            score_color = ACCENT_RED if score_val < -0.6 else (ACCENT_ORANGE if score_val < 0 else ACCENT_GREEN)
+        def select_case_for_review(case):
+            admin_tab_state["selected_case_code"] = case.get("case_code")
+            render_case_inspector(case)
 
+        def rebuild_case_review_queue(cases=None):
+            if cases is None:
+                cases = _filter_active_cases(
+                    _cases_for_statuses(fetch_all_complaints(), ACTIVE_STATUSES)
+                )
+            review_queue_count.value = f"Cases Awaiting Review ({len(cases)})"
+            items = []
+            for case in cases:
+                items.append(
+                    ft.Container(
+                        padding=9,
+                        bgcolor=SURFACE_ALT,
+                        border=make_border(CARD_BORDER),
+                        border_radius=7,
+                        content=ft.Row([
+                            ft.Column([
+                                ft.Text(
+                                    case.get("case_code", "—"),
+                                    size=ui(11.5),
+                                    weight="bold",
+                                    color=ACCENT_BLUE,
+                                ),
+                                ft.Text(
+                                    f"{_case_status(case)} · {case.get('sector') or 'Others / General'} · "
+                                    f"{case.get('priority') or 'Medium'} priority",
+                                    size=ui(10.5),
+                                    color=TEXT_MUTED,
+                                ),
+                                ft.Text(
+                                    str(case.get("raw_text") or ""),
+                                    size=ui(11),
+                                    color=TEXT_DARK,
+                                    max_lines=2,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                            ], spacing=2, expand=True),
+                            ft.OutlinedButton(
+                                "Review",
+                                on_click=lambda e, selected=case: select_case_for_review(selected),
+                            ),
+                        ], spacing=8),
+                    )
+                )
+            review_queue_body.controls = items or [
+                ft.Container(
+                    alignment=ft.Alignment.CENTER,
+                    padding=20,
+                    content=ft.Text(
+                        "No cases awaiting review.",
+                        size=ui(12),
+                        color=TEXT_MUTED,
+                    ),
+                )
+            ]
+
+        rebuild_case_review_queue(_filter_active_cases(active_cases))
+
+        table_rows = []
+        visible_active_cases = _filter_active_cases(active_cases)
+        for case in visible_active_cases[:50]:
+            snippet = case["raw_text"][:34] + "..." if len(case["raw_text"]) > 34 else case["raw_text"]
+            priority = case.get("priority", "Medium")
+            p_color = ACCENT_RED if priority == "Urgent" else (ACCENT_ORANGE if priority == "High" else ACCENT_BLUE)
             table_rows.append(
                 ft.DataRow(
                     cells=[
-                        ft.DataCell(ft.Text(c["case_code"], size=11, color="white", weight="bold")),
-                        ft.DataCell(ft.Text(snippet, size=11, color=TEXT_MUTED)),
-                        ft.DataCell(ft.Container(content=ft.Text(c["sector"], size=9, color=ACCENT_BLUE, weight="bold"), bgcolor="#1E2638", padding=ft.Padding.only(left=6, right=6, top=2, bottom=2), border_radius=4)),
-                        ft.DataCell(ft.Text(f"{score_val:.2f}", size=11, color=score_color, weight="bold")),
-                        ft.DataCell(ft.Container(content=ft.Text(c["priority"], size=9, color="white", weight="bold"), bgcolor=p_bg, padding=ft.Padding.only(left=6, right=6, top=2, bottom=2), border_radius=4)),
+                        ft.DataCell(ft.Text(case["case_code"], size=ui(12), color=ACCENT_BLUE, weight="bold")),
+                        ft.DataCell(ft.Text(str(case.get("submitted_at") or "—")[:16].replace("T", " "), size=ui(10.8), color=TEXT_MUTED)),
+                        ft.DataCell(ft.Text(snippet, size=ui(12), color=TEXT_DARK)),
+                        ft.DataCell(ft.Text(case.get("sector", "General"), size=ui(11), color=TEXT_SECONDARY)),
+                        ft.DataCell(ft.Text(case.get("sentiment", "Neutral"), size=ui(11), color=TEXT_DARK)),
+                        ft.DataCell(
+                            ft.Container(
+                                width=ui(84),
+                                height=ui(30),
+                                alignment=ft.Alignment.CENTER,
+                                content=ft.Text(
+                                    priority,
+                                    size=ui(10),
+                                    color="white",
+                                    weight="bold",
+                                    text_align=ft.TextAlign.CENTER,
+                                ),
+                                bgcolor=p_color,
+                                border_radius=ui(6),
+                            )
+                        ),
                     ],
-                    on_select_change=lambda e, case=c: render_case_inspector(case)
+                    on_select_change=lambda e, selected=case: go_admin_tab("case_review", selected),
                 )
             )
 
-        queue_content = (
-            ft.DataTable(
-                columns=[
-                    ft.DataColumn(ft.Text("ID", size=10, weight="bold", color=TEXT_MUTED)),
-                    ft.DataColumn(ft.Text("COMPLAINT SNIPPET", size=10, weight="bold", color=TEXT_MUTED)),
-                    ft.DataColumn(ft.Text("SECTOR", size=10, weight="bold", color=TEXT_MUTED)),
-                    ft.DataColumn(ft.Text("SENTIMENT", size=10, weight="bold", color=TEXT_MUTED)),
-                    ft.DataColumn(ft.Text("PRIORITY", size=10, weight="bold", color=TEXT_MUTED)),
-                ],
-                rows=table_rows,
-                show_checkbox_column=False,
-                heading_row_height=30,
-                data_row_min_height=34,
+        queue_content = ft.DataTable(
+            columns=[
+                ft.DataColumn(ft.Text("CASE ID", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                ft.DataColumn(ft.Text("SUBMITTED", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                ft.DataColumn(ft.Text("COMPLAINT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                ft.DataColumn(ft.Text("SECTOR", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                ft.DataColumn(ft.Text("SENTIMENT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                ft.DataColumn(ft.Text("PRIORITY", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+            ],
+            rows=table_rows,
+            show_checkbox_column=False,
+            heading_row_height=42,
+            data_row_min_height=48,
+        ) if table_rows else ft.Container(
+            alignment=ft.Alignment.CENTER, padding=30,
+            content=ft.Text("No active cases in the queue.", size=ui(12), color=TEXT_MUTED),
+        )
+
+        queue_body = ft.Container(
+            content=ft.Row([queue_content], scroll=ft.ScrollMode.AUTO),
+            expand=True,
+        )
+
+        def handle_case_sort(e):
+            value = getattr(e.control, "value", None) or "Sector (A-Z)"
+            admin_sort_state["value"] = value
+            admin_queue_state["sort"] = value
+            rebuild_active_queue()
+            page.update()
+
+        def handle_queue_search(e):
+            admin_queue_state["search"] = getattr(e.control, "value", "") or ""
+            rebuild_active_queue()
+            page.update()
+
+        def handle_sector_filter(e):
+            admin_queue_state["sector"] = (
+                getattr(e.control, "value", None) or "All Sectors"
             )
-            if table_rows else
-            ft.Container(
-                alignment=ft.Alignment.CENTER, padding=30,
-                content=ft.Text("No active cases in queue.", size=11, color=TEXT_MUTED, italic=True)
-            )
+            rebuild_active_queue()
+            page.update()
+
+        queue_search = ft.TextField(
+            label="Search active cases",
+            hint_text="Case ID, complaint text, priority...",
+            value=admin_queue_state.get("search", ""),
+            prefix_icon=ft.Icons.SEARCH,
+            on_change=handle_queue_search,
+            dense=True,
+            col={"xs": 12, "md": 4},
+        )
+
+        sector_filter = ft.Dropdown(
+            label="Filter by sector",
+            value=admin_queue_state.get("sector", "All Sectors"),
+            options=[
+                ft.dropdown.Option("All Sectors"),
+                ft.dropdown.Option("Health & Sanitation"),
+                ft.dropdown.Option("Public Safety"),
+                ft.dropdown.Option("Public Infrastructure"),
+                ft.dropdown.Option("Peace & Order"),
+                ft.dropdown.Option("Others / General"),
+            ],
+            on_select=handle_sector_filter,
+            dense=True,
+            col={"xs": 12, "sm": 6, "md": 4},
+        )
+
+        sort_dropdown = ft.Dropdown(
+            label="Sort active cases",
+            value=admin_sort_state["value"],
+            options=[
+                ft.dropdown.Option("Sector (A-Z)"),
+                ft.dropdown.Option("Sector (Z-A)"),
+                ft.dropdown.Option("Newest to Oldest"),
+                ft.dropdown.Option("Oldest to Newest"),
+                ft.dropdown.Option("Priority: Urgent First"),
+            ],
+            on_select=handle_case_sort,
+            dense=True,
+            col={"xs": 12, "sm": 6, "md": 4},
         )
 
         queue_table = ft.Container(
-            expand=2, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=8, padding=14,
+            col={"xs": 12}, bgcolor=CARD_BG, border=make_border(CARD_BORDER), border_radius=12, padding=20,
             content=ft.Column([
-                ft.Row([
-                    ft.Row([
-                        ico("queue", size=16, color=ACCENT_RED),
-                        ft.Text("Active Case Queue — Urgent First", size=13, weight="bold", color="white"),
-                    ], spacing=6),
-                    ft.Row([
-                        ft.Button(
-                            content=ft.Row([ico("file_download", size=12, color="white"), ft.Text("Export CSV", size=10, color="white", weight="bold")], spacing=4),
-                            bgcolor="#1E293B", height=26,
-                            on_click=lambda e: handle_export_csv()
-                        ),
-                        ft.Text(f"Total: {len(all_cases)}", size=10, color=ACCENT_BLUE)
-                    ], spacing=8)
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Container(height=4),
-                queue_content
-            ], spacing=6)
+                ft.ResponsiveRow([
+                    ft.Container(
+                        col={"xs": 12, "md": 9},
+                        content=ft.Column([
+                            ft.Text("Active Case Queue", size=ui(16), weight="bold", color=TEXT_DARK),
+                            ft.Text(
+                                "Only Pending / Under Review cases appear here. "
+                                "Use search, sector filtering, and sector-first sorting.",
+                                size=ui(11),
+                                color=TEXT_MUTED,
+                            ),
+                        ], spacing=1),
+                    ),
+                    ft.Button(
+                        content=ft.Text("Export", size=ui(14.5)),
+                        bgcolor=ACCENT_BLUE,
+                        color="white",
+                        on_click=lambda e: handle_export_csv(),
+                        col={"xs": 12, "md": 3},
+                    ),
+                ], spacing=8, run_spacing=8),
+                ft.Container(height=ui(4)),
+                ft.ResponsiveRow(
+                    [queue_search, sector_filter, sort_dropdown],
+                    spacing=8,
+                    run_spacing=8,
+                ),
+                ft.Divider(color=CARD_BORDER, height=ui(10)),
+                queue_body,
+            ], spacing=5),
         )
 
-        bottom_row = ft.Row([queue_table, inspector_panel], spacing=12, expand=True)
-
-        header_bar = ft.Row([
-            ft.Column([
-                ft.Text("Triage Dashboard", size=22, weight="bold", color="white"),
-                ft.Text(f"{datetime.now().strftime('%B %d, %Y')} · Real-time Pulse", size=11, color=TEXT_MUTED)
-            ], spacing=2),
-            ft.Container(
-                content=ft.Row([ft.Container(width=8, height=8, bgcolor=ACCENT_GREEN, border_radius=4), ft.Text("System Live", size=10, color=ACCENT_GREEN, weight="bold")]),
-                bgcolor="#102A20", border=make_border("#1D4D38"), padding=ft.Padding.only(left=10, right=10, top=5, bottom=5), border_radius=12
+        def rebuild_active_queue():
+            fresh_cases = _filter_active_cases(_cases_for_statuses(fetch_all_complaints(), ACTIVE_STATUSES))
+            rebuild_case_review_queue(fresh_cases)
+            fresh_rows = []
+            for case in fresh_cases[:50]:
+                snippet = case["raw_text"][:34] + "..." if len(case["raw_text"]) > 34 else case["raw_text"]
+                priority = case.get("priority", "Medium")
+                p_color = ACCENT_RED if priority == "Urgent" else (ACCENT_ORANGE if priority == "High" else ACCENT_BLUE)
+                fresh_rows.append(
+                    ft.DataRow(
+                        cells=[
+                            ft.DataCell(ft.Text(case["case_code"], size=ui(12), color=ACCENT_BLUE, weight="bold")),
+                            ft.DataCell(ft.Text(str(case.get("submitted_at") or "—")[:16].replace("T", " "), size=ui(10.8), color=TEXT_MUTED)),
+                            ft.DataCell(ft.Text(snippet, size=ui(12), color=TEXT_DARK)),
+                            ft.DataCell(ft.Text(case.get("sector", "General"), size=ui(11), color=TEXT_SECONDARY)),
+                            ft.DataCell(ft.Text(case.get("sentiment", "Neutral"), size=ui(11), color=TEXT_DARK)),
+                            ft.DataCell(
+                            ft.Container(
+                                width=ui(84),
+                                height=ui(30),
+                                alignment=ft.Alignment.CENTER,
+                                content=ft.Text(
+                                    priority,
+                                    size=ui(10),
+                                    color="white",
+                                    weight="bold",
+                                    text_align=ft.TextAlign.CENTER,
+                                ),
+                                bgcolor=p_color,
+                                border_radius=ui(6),
+                            )
+                        ),
+                        ],
+                        on_select_change=lambda e, selected=case: go_admin_tab("case_review", selected),
+                    )
+                )
+            fresh_queue_content = (
+                ft.DataTable(
+                    columns=[
+                        ft.DataColumn(ft.Text("CASE ID", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                        ft.DataColumn(ft.Text("SUBMITTED", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                        ft.DataColumn(ft.Text("COMPLAINT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                        ft.DataColumn(ft.Text("SECTOR", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                        ft.DataColumn(ft.Text("SENTIMENT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                        ft.DataColumn(ft.Text("PRIORITY", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                    ],
+                    rows=fresh_rows, show_checkbox_column=False, heading_row_height=42, data_row_min_height=48,
+                ) if fresh_rows else ft.Container(
+                    alignment=ft.Alignment.CENTER, padding=30,
+                    content=ft.Text("No active cases in the queue.", size=ui(12), color=TEXT_MUTED),
+                )
             )
-        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
+            queue_body.content = ft.Row([fresh_queue_content], scroll=ft.ScrollMode.AUTO)
+
+        feedback_tab_body = ft.Container(expand=True)
+
+        def rebuild_feedback_tab():
+            entries, items = _build_feedback_log_items(limit=100)
+            feedback_tab_body.content = ft.Column(
+                [
+                    ft.ResponsiveRow([
+                        ft.Container(
+                            col={"xs": 12, "sm": 8},
+                            content=ft.Column([
+                                ft.Text(
+                                    "Resident Feedback Logs",
+                                    size=ui(17),
+                                    weight="bold",
+                                    color=TEXT_DARK,
+                                ),
+                                ft.Text(
+                                    "Shows actual submitted ratings/comments — not the complaint queue.",
+                                    size=ui(11),
+                                    color=TEXT_MUTED,
+                                ),
+                            ], spacing=1),
+                        ),
+                        ft.Container(
+                            col={"xs": 12, "sm": 4},
+                            alignment=ft.Alignment.CENTER_RIGHT,
+                            content=ft.Button(
+                        content=ft.Text("Refresh", size=ui(14.5)),
+                                icon=ft.Icons.REFRESH,
+                                on_click=lambda e: (
+                                    rebuild_feedback_tab(),
+                                    page.update(),
+                                ),
+                            ),
+                        ),
+                    ], spacing=8, run_spacing=8),
+                    ft.Divider(color=CARD_BORDER, height=ui(10)),
+                    ft.Text(
+                        f"{len(entries)} feedback submission(s)",
+                        size=ui(11.5),
+                        color=TEXT_MUTED,
+                    ),
+                    ft.Column(
+                        items,
+                        spacing=7,
+                        scroll=ft.ScrollMode.AUTO,
+                        expand=True,
+                    ),
+                ],
+                spacing=6,
+                expand=True,
+            )
+
+        rebuild_feedback_tab()
+
+        feedback_logs_panel = ft.Container(
+            content=feedback_tab_body,
+            expand=True,
+        )
+
+        live_signature = {"value": None}
+
+        def _dismiss_new_complaint_popup(dlg):
+            admin_notification_state["popup_open"] = False
+            close_dialog(dlg)
+
+        def _review_new_complaint(dlg, case):
+            admin_notification_state["popup_open"] = False
+            close_dialog(dlg)
+            show_toast(f"Opened {case.get('case_code', 'new complaint')} for review.")
+            go_admin_tab("case_review", case)
+
+        def show_new_complaint_popup(new_cases):
+            if not new_cases or admin_notification_state["popup_open"]:
+                return
+
+            ordered = sorted(
+                new_cases,
+                key=lambda case: int(case.get("id") or 0),
+                reverse=True,
+            )
+            newest = ordered[0]
+            admin_notification_state["popup_open"] = True
+            admin_notification_state["unread"] += len(ordered)
+
+            case_code = newest.get("case_code") or "New Case"
+            sector = newest.get("sector") or "Others / General"
+            priority = newest.get("priority") or "Medium"
+            submitted = str(newest.get("submitted_at") or "").replace("T", " ")
+            complaint_text = str(newest.get("raw_text") or "").strip()
+            if len(complaint_text) > 180:
+                complaint_text = complaint_text[:177] + "..."
+
+            heading = (
+                "New Resident Complaint"
+                if len(ordered) == 1
+                else f"{len(ordered)} New Resident Complaints"
+            )
+
+            popup = ft.AlertDialog(
+                modal=False,
+                title=ft.Row(
+                    [
+                        ico("notifications_active", size=ui(28), color=ACCENT_RED),
+                        ft.Text(heading, size=ui(18), weight="bold", color=TEXT_DARK),
+                    ],
+                    spacing=8,
+                ),
+                content=ft.Container(
+                    width=430,
+                    content=ft.Column(
+                        [
+                            ft.Text(
+                                "A new complaint was submitted from the Resident Portal.",
+                                size=ui(12),
+                                color=TEXT_MUTED,
+                            ),
+                            ft.Container(
+                                padding=12,
+                                bgcolor=SURFACE_ALT,
+                                border=make_border(CARD_BORDER),
+                                border_radius=8,
+                                content=ft.Column(
+                                    [
+                                        ft.Text(
+                                            case_code,
+                                            size=ui(16),
+                                            weight="bold",
+                                            color=ACCENT_BLUE,
+                                        ),
+                                        ft.Text(
+                                            complaint_text or "No complaint text available.",
+                                            size=ui(12),
+                                            color=TEXT_DARK,
+                                        ),
+                                        ft.Text(
+                                            f"Sector: {sector}  ·  Priority: {priority}",
+                                            size=ui(11),
+                                            color=TEXT_SECONDARY,
+                                        ),
+                                        ft.Text(
+                                            f"Submitted: {submitted or 'Just now'}",
+                                            size=ui(10.5),
+                                            color=TEXT_MUTED,
+                                        ),
+                                    ],
+                                    spacing=4,
+                                ),
+                            ),
+                            (
+                                ft.Text(
+                                    f"+ {len(ordered) - 1} more new complaint(s) are now in the queue.",
+                                    size=ui(11),
+                                    color=ACCENT_ORANGE,
+                                    weight="bold",
+                                )
+                                if len(ordered) > 1
+                                else ft.Container()
+                            ),
+                        ],
+                        spacing=8,
+                        tight=True,
+                    ),
+                ),
+                actions=[
+                    ft.TextButton(
+                        content=ft.Text("Dismiss", size=ui(13.5)),
+                        on_click=lambda e: _dismiss_new_complaint_popup(popup),
+                    ),
+                    ft.Button(
+                        content=ft.Text("Review Case", size=ui(14.5)),
+                        bgcolor=ACCENT_BLUE,
+                        color="white",
+                        on_click=lambda e, case=newest: _review_new_complaint(
+                            popup, case
+                        ),
+                    ),
+                ],
+            )
+            open_dialog(popup)
+
+        def check_for_new_resident_complaints(fresh_all):
+            # If a notification dialog is already visible, leave newer cases
+            # queued so they can trigger the next popup after it is dismissed.
+            if admin_notification_state["popup_open"]:
+                return
+
+            last_seen = int(admin_notification_state["last_seen_id"] or 0)
+            new_cases = [
+                case
+                for case in fresh_all
+                if int(case.get("id") or 0) > last_seen
+                and str(case.get("source") or "Resident_Portal") == "Resident_Portal"
+                and not bool(case.get("is_demo"))
+            ]
+
+            if not new_cases:
+                return
+
+            admin_notification_state["last_seen_id"] = max(
+                int(case.get("id") or 0) for case in new_cases
+            )
+            show_new_complaint_popup(new_cases)
+
+        def refresh_workflow_counts():
+            fresh_all = fetch_all_complaints()
+            fresh_active = _cases_for_statuses(fresh_all, ACTIVE_STATUSES)
+            fresh_assigned = _cases_for_statuses(fresh_all, ASSIGNED_STATUSES)
+            fresh_escalated = _cases_for_statuses(fresh_all, ESCALATED_STATUSES)
+            fresh_resolved = _cases_for_statuses(fresh_all, RESOLVED_STATUSES)
+            counts = {
+                "ACTIVE": len(fresh_active),
+                "ASSIGNED": len(fresh_assigned),
+                "ESCALATED": len(fresh_escalated),
+                "RESOLVED": len(fresh_resolved),
+            }
+            for title, count in counts.items():
+                ctl = workflow_count_controls.get(title)
+                if ctl is not None:
+                    ctl.value = str(count)
+            return fresh_all, counts
+
+        def refresh_live_admin_panels():
+            fresh_all, counts = refresh_workflow_counts()
+            check_for_new_resident_complaints(fresh_all)
+
+            signature = (
+                len(fresh_all),
+                tuple((c.get("id"), c.get("status"), c.get("sector"), c.get("sentiment")) for c in fresh_all[:40]),
+                tuple(counts.items()),
+            )
+            live_refresh_text.value = f"Live · {datetime.now().strftime('%I:%M:%S %p')}"
+            if signature != live_signature["value"]:
+                live_signature["value"] = signature
+                sentiment_graph.content = build_sentiment_graph_content()
+                rebuild_active_queue()
+                if admin_tab_state.get("value") == "feedback_logs":
+                    rebuild_feedback_tab()
+            try:
+                page.update()
+            except Exception:
+                pass
+
+        def admin_page_container(content, *, padding=22):
+            """Wrap every Admin tab inside one consistent full-width card."""
+            return ft.Container(
+                expand=True,
+                bgcolor=CARD_BG,
+                border=make_border(CARD_BORDER),
+                border_radius=14,
+                padding=padding,
+                shadow=ft.BoxShadow(
+                    blur_radius=8,
+                    spread_radius=0,
+                    color="#12000000",
+                    offset=ft.Offset(0, 2),
+                ),
+                content=content,
+            )
+
+        dashboard_statistics = ft.Column(
+            [
+                ft.ResponsiveRow([
+                    ft.Container(
+                        col={"xs": 12, "sm": 8},
+                        content=ft.Column([
+                            ft.Text(
+                                "Dashboard Statistics",
+                                size=ui(21),
+                                weight="bold",
+                                color=TEXT_DARK,
+                            ),
+                            ft.Text(
+                                "Administrative statistics only. Operational work is separated into the Case Queue, Case Review, Sentiment Trend, and Feedback Logs tabs.",
+                                size=ui(11),
+                                color=TEXT_MUTED,
+                            ),
+                        ], spacing=1),
+                    ),
+                    ft.Container(
+                        col={"xs": 12, "sm": 4},
+                        alignment=ft.Alignment.CENTER_RIGHT,
+                        content=live_refresh_text,
+                    ),
+                ], spacing=8, run_spacing=6),
+                ft.Container(height=ui(4)),
+                kpi_row,
+                ft.Container(height=ui(8)),
+                workflow_row,
+                ft.Container(height=ui(8)),
+                sector_breakdown,
+                ft.Container(height=ui(8)),
+                priority_heatmap,
+            ],
+            spacing=10,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
+
+        language_rows = database.get_language_breakdown()
+        language_lines = [
+            ft.Text(
+                f"{row['language']}: {row['count']} ({row['pct']}%)",
+                size=ui(12),
+                color=TEXT_MUTED,
+            )
+            for row in language_rows
+        ] or [ft.Text("Language-wise scores: Not evaluated (no stored language labels yet).", size=ui(12), color=TEXT_MUTED)]
+        sentiment_tab_panel = ft.Column(
+            [
+                ft.Text(
+                    "Sentiment Trend",
+                    size=ui(18),
+                    weight="bold",
+                    color=TEXT_DARK,
+                ),
+                ft.Text(
+                    "7-day resident sentiment movement and anomaly monitoring.",
+                    size=ui(11),
+                    color=TEXT_MUTED,
+                ),
+                ft.Container(height=ui(4)),
+                sentiment_graph,
+                ft.Container(
+                    bgcolor=CARD_BG,
+                    border=make_border(CARD_BORDER),
+                    border_radius=12,
+                    padding=16,
+                    content=ft.Column([
+                        ft.Text("Language mix (stored classifications)", size=ui(14), weight="bold", color=TEXT_DARK),
+                        *language_lines,
+                    ], spacing=4),
+                ),
+            ],
+            spacing=10,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
+
+        case_review_panel = ft.Column(
+            [
+                ft.Text(
+                    "Case Review",
+                    size=ui(20),
+                    weight="bold",
+                    color=TEXT_DARK,
+                ),
+                ft.Text(
+                    "All cases awaiting action are listed here. Resolved and approved/assigned cases are excluded.",
+                    size=ui(12.5),
+                    color=TEXT_MUTED,
+                ),
+                ft.Container(height=ui(4)),
+                ft.Container(
+                    padding=12,
+                    bgcolor=CARD_BG,
+                    border=make_border(CARD_BORDER),
+                    border_radius=10,
+                    content=ft.Column([
+                        review_queue_count,
+                        review_queue_body,
+                    ], spacing=7),
+                ),
+                ft.Text("Selected Case Details", size=ui(14), weight="bold", color=TEXT_DARK),
+                inspector_panel,
+            ],
+            spacing=6,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
+
+        sector_report_cards = []
+        for s in sector_breakdown_data:
+            sector_report_cards.append(
+                ft.Container(
+                    bgcolor=CARD_BG,
+                    border=make_border(CARD_BORDER),
+                    border_radius=12,
+                    padding=16,
+                    content=ft.Row(
+                        [
+                            ft.Column(
+                                [
+                                    ft.Text(s["sector"], size=ui(16), weight="bold", color=TEXT_DARK),
+                                    ft.Text(
+                                        f"Precedent: {PRECEDENT_MAP.get(s['sector'], 'Naga City Citizen Charter')}",
+                                        size=ui(12),
+                                        color=TEXT_MUTED,
+                                    ),
+                                ],
+                                spacing=4,
+                                expand=True,
+                            ),
+                            ft.Text(
+                                f"{s['count']} cases ({s['pct']}%)",
+                                size=ui(16),
+                                weight="bold",
+                                color=ACCENT_BLUE,
+                            ),
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                )
+            )
+        sector_reports_panel = ft.Column(
+            [
+                ft.Text("Sector Reports", size=ui(20), weight="bold", color=TEXT_DARK),
+                ft.Text(
+                    "View the distribution of complaints by sector and the linked policy basis used by the portal.",
+                    size=ui(12.5),
+                    color=TEXT_MUTED,
+                ),
+                ft.Container(height=ui(6)),
+                ft.Column(sector_report_cards, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True),
+            ],
+            spacing=6,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
+
+        precedent_cards = []
+        for sec, law in PRECEDENT_MAP.items():
+            precedent_cards.append(
+                ft.Container(
+                    bgcolor=CARD_BG,
+                    border=make_border(CARD_BORDER),
+                    border_radius=12,
+                    padding=16,
+                    content=ft.Column(
+                        [
+                            ft.Row([
+                                ico("gavel", size=ui(18), color=ACCENT_GREEN),
+                                ft.Text(sec, size=ui(16), weight="bold", color=TEXT_DARK),
+                            ], spacing=8),
+                            ft.Text(law, size=ui(13), color=ACCENT_BLUE),
+                            ft.Text(
+                                "Reference used for SLA guidance, mediation summons, inter-agency endorsements, and administrative actions.",
+                                size=ui(12),
+                                color=TEXT_MUTED,
+                            ),
+                        ],
+                        spacing=5,
+                    ),
+                )
+            )
+        precedents_panel = ft.Column(
+            [
+                ft.Text("Precedents & Legal References", size=ui(20), weight="bold", color=TEXT_DARK),
+                ft.Text(
+                    "These are the governance references used when the system generates recommendations.",
+                    size=ui(12.5),
+                    color=TEXT_MUTED,
+                ),
+                ft.Container(height=ui(6)),
+                ft.Column(precedent_cards, spacing=10, scroll=ft.ScrollMode.AUTO, expand=True),
+            ],
+            spacing=6,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
+
+        eval_stats = database.get_evaluation_stats()
+        rag_stats = database.get_rag_evaluation_stats()
+        kappa_lines = _kappa_lines(eval_stats)
+        pii_status = pii_engine_status()
+        bench_rows = database.get_model_benchmark_summary()
+
+        validation_panel = ft.Column(
+            [
+                ft.Text("Validation & Compliance", size=ui(20), weight="bold", color=TEXT_DARK),
+                ft.Text(
+                    "Live rubric, RAGAS, and privacy status. Summary values appear only when stored evidence exists.",
+                    size=ui(12.5),
+                    color=TEXT_MUTED,
+                ),
+                ft.Container(
+                    bgcolor="#ECFDF5",
+                    border=ft.Border.all(1, "#A7F3D0"),
+                    border_radius=12,
+                    padding=16,
+                    content=ft.Column([
+                        ft.Text("RECORDED HUMAN EVALUATION", size=ui(12), weight="bold", color="#065F46"),
+                        ft.Text(
+                            f"Rubric average: {eval_stats['overall_avg']:.2f} / 5.0 ({eval_stats['total']} ratings)"
+                            if eval_stats.get("total") else "Rubric average: Not evaluated",
+                            size=ui(14), weight="bold", color="#047857",
+                        ),
+                        ft.Text(kappa_lines[0], size=ui(12), color="#065F46"),
+                        ft.Text(kappa_lines[1], size=ui(12), color="#065F46"),
+                        ft.Text(
+                            f"RAGAS: Faithfulness {rag_stats['faithfulness']:.0%}, Relevance {rag_stats['answer_relevance']:.0%}, Context {rag_stats['context_precision']:.0%} ({rag_stats['n']} stored rows)"
+                            if rag_stats.get("n") else "RAGAS: Not evaluated",
+                            size=ui(12), color="#065F46",
+                        ),
+                        ft.Text(
+                            "Model metrics: " + "; ".join(
+                                f"{row.get('model_name')} {row.get('task')} acc="
+                                + (f"{row['accuracy']:.0%}" if row.get("accuracy") is not None else "n/a")
+                                for row in bench_rows[:6]
+                            ) if bench_rows else "Model metrics: Not evaluated",
+                            size=ui(11), color="#065F46",
+                        ),
+                    ], spacing=4),
+                ),
+                ft.Container(
+                    bgcolor=CARD_BG,
+                    border=make_border(CARD_BORDER),
+                    border_radius=12,
+                    padding=16,
+                    content=ft.Column([
+                        ft.Text("DATA PRIVACY ACT OF 2012 (RA 10173)", size=ui(13), weight="bold", color=TEXT_DARK),
+                        ft.Text("• Resident intake is anonymized before storage.", size=ui(12), color=TEXT_MUTED),
+                        ft.Text(f"• Live PII engine: {pii_status['label']}.", size=ui(12), color=TEXT_MUTED),
+                        ft.Divider(color=CARD_BORDER),
+                        ft.Text("MUNICIPAL DATASET ALLOCATION (500 RECORDS)", size=ui(13), weight="bold", color=TEXT_DARK),
+                        ft.Text("• Health & Sanitation: 100 entries (80 synthetic + 20 augmented)", size=ui(12), color=TEXT_MUTED),
+                        ft.Text("• Public Safety: 100 entries (70 synthetic + 30 augmented)", size=ui(12), color=TEXT_MUTED),
+                        ft.Text("• Public Infrastructure: 100 entries (90 synthetic + 10 augmented)", size=ui(12), color=TEXT_MUTED),
+                        ft.Text("• Peace & Order: 100 entries (60 synthetic + 40 augmented)", size=ui(12), color=TEXT_MUTED),
+                        ft.Text("• Others / General: 100 entries (50 synthetic + 50 augmented)", size=ui(12), color=TEXT_MUTED),
+                        ft.Text("• Split: 70% Train (350), 15% Validation (75), 15% Testing (75)", size=ui(12), color=TEXT_MUTED),
+                    ], spacing=5),
+                ),
+            ],
+            spacing=10,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
+
+        staff = database.list_users() if is_current_super_admin() else []
+        active_staff = [u for u in staff if u.get("is_active") and u.get("role") in ("admin", "officer", "evaluator")]
+        super_admins = [u for u in staff if u.get("is_active") and u.get("is_super_admin")]
+        super_admin_panel = ft.Column(
+            [
+                ft.Text("Super Admin", size=ui(20), weight="bold", color=TEXT_DARK),
+                ft.Text(
+                    "Manage staff access and review privileged administrative activity.",
+                    size=ui(12.5),
+                    color=TEXT_MUTED,
+                ),
+                ft.ResponsiveRow(
+                    [
+                        ft.Container(
+                            col={"xs": 12, "sm": 6},
+                            bgcolor=CARD_BG,
+                            border=make_border(CARD_BORDER),
+                            border_radius=12,
+                            padding=16,
+                            content=ft.Column([
+                                ft.Text("Active Super Admins", size=ui(12), weight="bold", color=TEXT_MUTED),
+                                ft.Text(str(len(super_admins)), size=ui(30), weight="bold", color=TEXT_DARK),
+                            ], spacing=4),
+                        ),
+                        ft.Container(
+                            col={"xs": 12, "sm": 6},
+                            bgcolor=CARD_BG,
+                            border=make_border(CARD_BORDER),
+                            border_radius=12,
+                            padding=16,
+                            content=ft.Column([
+                                ft.Text("Active Staff Accounts", size=ui(12), weight="bold", color=TEXT_MUTED),
+                                ft.Text(str(len(active_staff)), size=ui(30), weight="bold", color=TEXT_DARK),
+                            ], spacing=4),
+                        ),
+                    ],
+                    spacing=12,
+                    run_spacing=12,
+                ),
+                ft.Container(
+                    bgcolor=CARD_BG,
+                    border=make_border(CARD_BORDER),
+                    border_radius=12,
+                    padding=16,
+                    content=ft.Column([
+                        ft.Text("Only the Super Admin can manage staff accounts and audit privileged activity.", size=ui(12.5), color=TEXT_MUTED),
+                        ft.Row([
+                            ft.Button(content=ft.Text("Manage Staff", size=ui(14.5)), bgcolor=ACCENT_BLUE, color="white", on_click=lambda e: open_user_management_dialog()),
+                            ft.OutlinedButton(content=ft.Text("Audit Log", size=ui(14)), on_click=lambda e: open_audit_log_dialog()),
+                        ], spacing=10, wrap=True),
+                    ], spacing=10),
+                ),
+            ] if is_current_super_admin() else [
+                ft.Text("Super Admin", size=ui(20), weight="bold", color=TEXT_DARK),
+                ft.Text("Super Admin access is required to view this section.", size=ui(12.5), color=TEXT_MUTED),
+            ],
+            spacing=10,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
+
+        conn = get_db()
+        try:
+            complaint_count = conn.execute("SELECT COUNT(*) FROM complaints").fetchone()[0]
+            user_count = conn.execute("SELECT COUNT(*) FROM users WHERE is_active=1").fetchone()[0]
+            audit_count = conn.execute("SELECT COUNT(*) FROM audit_logs").fetchone()[0]
+            integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            conn.close()
+
+        transformer_state = (
+            f"Loaded ({ir.transformer_name})" if ir.transformer_multitask or ir.transformer_sector_model is not None
+            else ("Loading in background" if LOAD_DEEP_TRANSFORMER else "Disabled")
+        )
+        edge_models = ", ".join([
+            name for name, model in [
+                ("Sector", ir.sector_model), ("Priority", ir.priority_model),
+                ("Sentiment", ir.sentiment_model), ("Language", ir.language_model),
+            ] if model is not None
+        ]) or "Rule-based fallback active"
+
+        settings_panel = ft.Column(
+            [
+                ft.Text("System Settings", size=ui(20), weight="bold", color=TEXT_DARK),
+                ft.Text(
+                    "Review system health, database status, and runtime model configuration.",
+                    size=ui(12.5),
+                    color=TEXT_MUTED,
+                ),
+                ft.ResponsiveRow([
+                    ft.Container(
+                        col={"xs": 12, "sm": 6},
+                        bgcolor=CARD_BG,
+                        border=make_border(CARD_BORDER),
+                        border_radius=12,
+                        padding=16,
+                        content=ft.Column([
+                            ft.Text("Database", size=ui(12.5), weight="bold", color=TEXT_MUTED),
+                            ft.Text(f"SQLite · {complaint_count} complaints", size=ui(16), weight="bold", color=TEXT_DARK),
+                            ft.Text(f"Integrity: {integrity}", size=ui(12), color=TEXT_MUTED),
+                        ], spacing=4),
+                    ),
+                    ft.Container(
+                        col={"xs": 12, "sm": 6},
+                        bgcolor=CARD_BG,
+                        border=make_border(CARD_BORDER),
+                        border_radius=12,
+                        padding=16,
+                        content=ft.Column([
+                            ft.Text("Staff & Audit", size=ui(12.5), weight="bold", color=TEXT_MUTED),
+                            ft.Text(f"{user_count} active staff users", size=ui(16), weight="bold", color=TEXT_DARK),
+                            ft.Text(f"{audit_count} audit records", size=ui(12), color=TEXT_MUTED),
+                        ], spacing=4),
+                    ),
+                ], spacing=12, run_spacing=12),
+                ft.Container(
+                    bgcolor=CARD_BG,
+                    border=make_border(CARD_BORDER),
+                    border_radius=12,
+                    padding=16,
+                    content=ft.Column([
+                        ft.Text("AI & RAG Runtime", size=ui(13), weight="bold", color=TEXT_DARK),
+                        ft.Text(f"Production classifiers: {edge_models}", size=ui(12), color=TEXT_MUTED),
+                        ft.Text(f"Deep transformer runtime: {transformer_state}", size=ui(12), color=TEXT_MUTED),
+                        ft.Text(
+                            "RAG service: LlamaIndex + local Llama 3"
+                            if query_engine is not None
+                            else "RAG service: Chroma/BGE-M3 retrieval + template SOP (Llama 3 not connected)",
+                            size=ui(12), color=TEXT_MUTED,
+                        ),
+                        ft.Text(f"Signed in as: {current_admin_name()}", size=ui(12.5), color=ACCENT_GREEN, weight="bold"),
+                    ], spacing=5),
+                ),
+            ],
+            spacing=10,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+        )
+
+        admin_tab_content = {
+            "dashboard": admin_page_container(dashboard_statistics),
+            "case_queue": admin_page_container(
+                ft.Column(
+                    [queue_table],
+                    scroll=ft.ScrollMode.AUTO,
+                    expand=True,
+                )
+            ),
+            "case_review": admin_page_container(case_review_panel),
+            "sentiment": admin_page_container(sentiment_tab_panel),
+            "feedback_logs": admin_page_container(feedback_logs_panel),
+            "sector_reports": admin_page_container(sector_reports_panel),
+            "precedents": admin_page_container(precedents_panel),
+            "validation": admin_page_container(validation_panel),
+            "super_admin": admin_page_container(super_admin_panel),
+            "settings": admin_page_container(settings_panel),
+        }.get(active_admin_tab, admin_page_container(dashboard_statistics))
 
         main_admin_content = ft.Container(
-            expand=True, padding=16,
-            content=ft.Column([
-                header_bar,
-                ft.Container(height=4),
-                kpi_row,
-                ft.Container(height=4),
-                middle_row,
-                ft.Container(height=4),
-                bottom_row
-            ], scroll=ft.ScrollMode.AUTO, expand=True)
+            expand=True,
+            bgcolor=PAGE_BG,
+            padding=ft.Padding.only(left=22, right=22, top=18, bottom=22),
+            animate=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
+            content=admin_tab_content,
         )
 
-        return ft.Row(
-            [admin_sidebar, main_admin_content],
-            expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
-        )
+        refresh_generation = admin_refresh_generation["value"]
+
+        async def _live_admin_refresh_loop():
+            # Poll SQLite every two seconds; controls redraw only when data changes while this Admin page remains active.
+            while current_view.get("name") == "admin" and admin_refresh_generation["value"] == refresh_generation:
+                await asyncio.sleep(2)
+                if current_view.get("name") != "admin" or admin_refresh_generation["value"] != refresh_generation:
+                    break
+                refresh_live_admin_panels()
+
+        try:
+            run_task = getattr(page, "run_task", None)
+            if callable(run_task):
+                run_task(_live_admin_refresh_loop)
+        except Exception as exc:
+            print(f"[LIVE REFRESH WARNING] {exc}", flush=True)
+
+        return ft.Column([
+            admin_top_header,
+            admin_nav_bar,
+            main_admin_content,
+        ], expand=True, spacing=0)
+
+    def sign_out_resident():
+        was_guest = resident_access.get("mode") == "guest" and not resident_user.get("user")
+        resident_user["user"] = None
+        resident_access["mode"] = None
+        resident_session_credentials.clear()
+        current_session_case.update({
+            "code": None, "sector": "—", "sentiment": "—", "language": "—",
+            "confidence": "—", "status": "Ready", "precedent": None, "tracking_pin": None,
+        })
+        gateway_mode["value"] = "resident"
+        show_toast("Guest session ended." if was_guest else "Signed out of resident account.")
+        set_active_view("gateway")
 
     def build_gateway_view():
-        """Centered municipal login card. Custom tabs — no SegmentedButton (Flet 1.x set serialization)."""
         page.theme_mode = ft.ThemeMode.LIGHT
-        page.bgcolor = "#F1F5F9"
+        page.bgcolor = "#EEF3F8"
 
-        NAVY = "#1E3A5F"
-        PRIMARY = NAVY
-        TEXT_DARK = "#0F172A"
-        TEXT_MUTED = "#94A3B8"
-        TEXT_BODY = "#64748B"
-        CARD_BORDER = "#E2E8F0"
-        TAB_IDLE_BG = "#F8FAFC"
-        INPUT_BG = "#F8FAFC"
-        INPUT_BORDER = "#CBD5E1"
-        INPUT_FOCUS = "#2563EB"
-        ERROR_COLOR = "#DC2626"
-        SUCCESS_COLOR = "#059669"
+        BG = "#EEF3F8"
+        CARD = "#FFFFFF"
+        BORDER = "#DCE5EE"
+        NAVY = "#17365D"
+        BLUE = "#2F5DA8"
+        TEXT = "#22324A"
+        MUTED = "#77869A"
+        FIELD_BG = "#F7FAFD"
 
-        selected_role = "resident"
-        message = ft.Text("", size=12, color=TEXT_BODY, text_align=ft.TextAlign.CENTER)
+        auth_mode = gateway_mode
+        # Keep the authentication card compact instead of stretching across the window.
+        body_holder = ft.Container(width=450)
+        tabs_holder = ft.Container(width=460)
 
-        def field(label, icon, *, password=False, hint=""):
-            return ft.TextField(
-                label=label,
-                hint_text=hint,
-                prefix_icon=icon,
-                bgcolor=INPUT_BG,
-                border_color=INPUT_BORDER,
-                focused_border_color=INPUT_FOCUS,
-                color=TEXT_DARK,
-                cursor_color=TEXT_DARK,
-                label_style=ft.TextStyle(color=TEXT_BODY, size=12),
-                text_style=ft.TextStyle(color=TEXT_DARK, size=14),
-                password=password,
-                can_reveal_password=password,
-                border_radius=8,
-                height=52,
+        def tab_button(label, mode):
+            active = (
+                auth_mode["value"] == mode
+                or (mode == "resident" and auth_mode["value"] == "register")
+            )
+            return ft.Container(
+                expand=True,
+                height=ui(42),
+                alignment=ft.Alignment.CENTER,
+                bgcolor=NAVY if active else "#F5F7FA",
+                border_radius=5,
+                content=ft.Text(label, size=ui(12.5), weight="bold" if active else "normal", color="white" if active else MUTED),
+                on_click=lambda e: switch_tab(mode),
             )
 
-        username_field = field("Username", ft.Icons.PERSON)
-        password_field = field("Password", ft.Icons.LOCK, password=True)
-        fullname_field = field("Full name", ft.Icons.BADGE)
-        designation_field = field("Designation", ft.Icons.WORK_OUTLINE, hint="Captain, Secretary, Lupon…")
-        token_field = field("Developer token", ft.Icons.VPN_KEY, password=True)
-
-        form_body = ft.Column(spacing=12, tight=True, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
-        tab_boxes: dict[str, ft.Container] = {}
-
-        def primary_button(label, on_click, *, bgcolor=PRIMARY):
-            return ft.Button(
-                content=ft.Text(label, weight="bold", size=14, color="white", text_align=ft.TextAlign.CENTER),
-                bgcolor=bgcolor,
-                color="white",
-                height=48,
-                width=388,
-                style=ft.ButtonStyle(shape=ft.RoundedRectangleBorder(radius=10)),
-                on_click=on_click,
-            )
-
-        def paint_tabs():
-            for key, box in tab_boxes.items():
-                active = key == selected_role
-                box.bgcolor = NAVY if active else TAB_IDLE_BG
-                box.border = ft.Border.all(1, NAVY if active else CARD_BORDER)
-                label = box.content
-                if isinstance(label, ft.Text):
-                    label.color = "white" if active else TEXT_BODY
-                    label.weight = "bold" if active else "w500"
-
-        def rebuild_form():
-            form_body.controls.clear()
-            if selected_role == "resident":
-                form_body.controls.extend([
-                    ft.Text("Welcome, resident.", size=20, weight="bold", color=TEXT_DARK, text_align=ft.TextAlign.CENTER),
-                    ft.Text(
-                        "File a grievance, track your case status, and receive barangay\nguidance — no account needed.",
-                        size=13,
-                        color=TEXT_BODY,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                    ft.Container(height=4),
-                    primary_button("Continue as Resident  →", on_continue_resident),
-                ])
-            elif selected_role == "admin":
-                form_body.controls.extend([
-                    ft.Text("Official login", size=20, weight="bold", color=TEXT_DARK, text_align=ft.TextAlign.CENTER),
-                    ft.Text(
-                        "For the Punong Barangay, Secretary, Lupon, and committee heads.",
-                        size=13,
-                        color=TEXT_BODY,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                    username_field,
-                    password_field,
-                    primary_button("Sign in to DSS  →", on_official_login),
-                ])
-            else:
-                form_body.controls.extend([
-                    ft.Text("Register admin", size=20, weight="bold", color=TEXT_DARK, text_align=ft.TextAlign.CENTER),
-                    ft.Text(
-                        "Official accounts require a developer token issued by the project team.",
-                        size=13,
-                        color=TEXT_BODY,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                    fullname_field,
-                    designation_field,
-                    username_field,
-                    password_field,
-                    token_field,
-                    primary_button("Create official account  →", on_register_admin, bgcolor="#047857"),
-                ])
-
-        def select_role(_e, role: str):
-            nonlocal selected_role
-            selected_role = role
-            message.value = ""
-            paint_tabs()
-            rebuild_form()
+        def switch_tab(mode):
+            auth_mode["value"] = mode
+            tabs_holder.content = build_tabs()
+            body_holder.content = build_auth_body()
             page.update()
 
-        def on_continue_resident(_e):
-            nonlocal current_user
-            current_user = {
-                "user_id": None,
-                "username": "resident",
-                "role": "resident",
-                "full_name": "Resident",
-                "designation": "Citizen",
-            }
+        def build_tabs():
+            return ft.Row([
+                tab_button("Resident Access", "resident"),
+                tab_button("Official Login", "official"),
+            ], spacing=ui(5))
+
+        def link_guest_session_cases_to_account(user_id):
+            if not user_id:
+                return
+            linked = 0
+            for code, pin in list(resident_session_credentials.items()):
+                try:
+                    if database.link_case_to_resident(code, pin, user_id):
+                        linked += 1
+                except Exception as exc:
+                    print(f"[RESIDENT LINK WARNING] {code}: {exc}", flush=True)
+            if linked:
+                show_toast(f"{linked} guest case(s) added to your account history.")
+
+        def continue_as_guest(e=None):
+            resident_user["user"] = None
+            resident_access["mode"] = "guest"
+            resident_session_credentials.clear()
+            current_session_case.update({
+                "code": None, "sector": "—", "sentiment": "—", "language": "—",
+                "confidence": "—", "status": "Ready", "precedent": None, "tracking_pin": None,
+            })
             set_active_view("resident")
 
-        def on_official_login(_e):
-            nonlocal current_user
-            username = (username_field.value or "").strip()
-            password = (password_field.value or "").strip()
-            if not username or not password:
-                message.value = "Enter your official username and password."
-                message.color = ERROR_COLOR
+        def sign_in_resident(e, email_field, password_field, error_text):
+            authenticate_resident = getattr(database, "authenticate_resident", None)
+            if not callable(authenticate_resident):
+                error_text.value = "Resident account backend is not installed. Replace database.py with the account-enabled version, then restart the app."
                 page.update()
                 return
-            user = authenticate_user(username, password)
+            user = authenticate_resident(email_field.value or "", password_field.value or "")
             if not user:
-                message.value = "Those credentials were not recognized."
-                message.color = ERROR_COLOR
+                error_text.value = "Email or password is incorrect."
                 page.update()
                 return
-            if user.get("role") not in ("admin", "superadmin", "super_admin"):
-                message.value = "This portal is reserved for barangay officials."
-                message.color = ERROR_COLOR
+            resident_user["user"] = user
+            resident_access["mode"] = "account"
+            link_guest_session_cases_to_account(user.get("id"))
+            ui_preferences["resident_name"] = user.get("display_name") or "Resident"
+            save_ui_preferences()
+            set_active_view("resident")
+
+        def register_resident(e, name_field, email_field, password_field, confirm_field, error_text):
+            if (password_field.value or "") != (confirm_field.value or ""):
+                error_text.value = "Passwords do not match."
                 page.update()
                 return
-            current_user = user
+            register_account = getattr(database, "register_resident", None)
+            if not callable(register_account):
+                error_text.value = "Resident account backend is not installed. Replace database.py with the account-enabled version, run the migration, then restart the app."
+                page.update()
+                return
+            try:
+                user = register_account(
+                    email_field.value or "",
+                    password_field.value or "",
+                    display_name=name_field.value or "",
+                )
+            except Exception as exc:
+                error_text.value = str(exc)
+                page.update()
+                return
+            resident_user["user"] = user
+            resident_access["mode"] = "account"
+            link_guest_session_cases_to_account(user.get("id"))
+            ui_preferences["resident_name"] = user.get("display_name") or "Resident"
+            save_ui_preferences()
+            show_toast("Resident account created.")
+            set_active_view("resident")
+
+        def sign_in_official(e, username_field, password_field, error_text):
+            user = database.authenticate_user(username_field.value or "", password_field.value or "")
+            if not user:
+                error_text.value = "Invalid staff username or password."
+                page.update()
+                return
+            session_user["user"] = user
             set_active_view("admin")
 
-        def on_register_admin(_e):
-            username = (username_field.value or "").strip()
-            password = (password_field.value or "").strip()
-            fullname = (fullname_field.value or "").strip()
-            designation = (designation_field.value or "").strip()
-            token = (token_field.value or "").strip()
-            if not fullname or not designation or not username or not password:
-                message.value = "Complete all registration fields."
-                message.color = ERROR_COLOR
-                page.update()
-                return
-            if not token:
-                message.value = "A developer token is required before an official account can be created."
-                message.color = ERROR_COLOR
-                page.update()
-                return
-            success = register_user(username, password, "admin", fullname, designation, token)
-            if success:
-                message.value = "Account created. Switch to Official Login to sign in."
-                message.color = SUCCESS_COLOR
-                username_field.value = ""
-                password_field.value = ""
-                fullname_field.value = ""
-                designation_field.value = ""
-                token_field.value = ""
-            else:
-                message.value = "Registration failed. Check the token, or choose another username."
-                message.color = ERROR_COLOR
-            page.update()
+        def common_header(title, subtitle):
+            return ft.Column([
+                ft.Container(
+                    width=ui(50), height=ui(50), bgcolor=NAVY, border_radius=25,
+                    alignment=ft.Alignment.CENTER,
+                    content=ico("account_balance", size=ui(24), color="white"),
+                ),
+                ft.Text("Barangay Decision Support System", size=ui(21), weight="bold", color=NAVY),
+                ft.Text("Barangay Decision Support System", size=ui(11), color=MUTED),
+                ft.Container(height=ui(6)),
+                ft.Text(title, size=ui(18), weight="bold", color=TEXT),
+                ft.Text(subtitle, size=ui(12), color=MUTED, text_align=ft.TextAlign.CENTER),
+            ], spacing=3, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
 
-        def make_tab(role: str, caption: str, *, radius: ft.BorderRadius) -> ft.Container:
-            box = ft.Container(
-                expand=True,
-                padding=ft.Padding.symmetric(vertical=11, horizontal=6),
-                bgcolor=TAB_IDLE_BG,
-                border=ft.Border.all(1, CARD_BORDER),
-                border_radius=radius,
-                alignment=ft.Alignment.CENTER,
-                on_click=lambda e, r=role: select_role(e, r),
-                content=ft.Text(caption, size=12, color=TEXT_BODY, text_align=ft.TextAlign.CENTER),
+        def build_auth_body():
+            mode = auth_mode["value"]
+            error_text = ft.Text("", size=ui(11.5), color="#B45353", text_align=ft.TextAlign.CENTER)
+
+            if mode == "resident":
+                email = ft.TextField(
+                    label="Email",
+                    hint_text="resident@example.com",
+                    width=450,
+                    height=ui(52),
+                    text_size=ui(14),
+                    bgcolor=FIELD_BG,
+                    border_color=BORDER,
+                    on_submit=lambda e: sign_in_resident(e, email, password, error_text),
+                )
+                password = ft.TextField(
+                    label="Password",
+                    password=True,
+                    can_reveal_password=True,
+                    width=450,
+                    height=ui(52),
+                    text_size=ui(14),
+                    bgcolor=FIELD_BG,
+                    border_color=BORDER,
+                    on_submit=lambda e: sign_in_resident(e, email, password, error_text),
+                )
+                return ft.Column([
+                    common_header(
+                        "Welcome to Barangay DSS",
+                        "Report and track barangay concerns. Creating an account is optional.",
+                    ),
+                    ft.Container(height=ui(7)),
+                    ft.Button(
+                        content=ft.Text("Continue as Guest", size=ui(14.5)),
+                        icon=ft.Icons.ARROW_FORWARD_ROUNDED,
+                        bgcolor=NAVY,
+                        color="white",
+                        height=ui(48),
+                        width=450,
+                        on_click=continue_as_guest,
+                    ),
+                    ft.Text(
+                        "No registration required. You will receive a Case ID and private tracking PIN.",
+                        size=ui(10.5), color=MUTED, text_align=ft.TextAlign.CENTER,
+                    ),
+                    ft.Row([
+                        ft.Divider(expand=True, color=BORDER),
+                        ft.Text("or use your resident account", size=ui(10.5), color=MUTED),
+                        ft.Divider(expand=True, color=BORDER),
+                    ], spacing=8),
+                    email, password,
+                    ft.OutlinedButton(
+                        content=ft.Text("Sign In", size=ui(14)),
+                        height=ui(46), width=450,
+                        on_click=lambda e: sign_in_resident(e, email, password, error_text),
+                    ),
+                    error_text,
+                    ft.TextButton(
+                        content=ft.Text("Create an account for complaint history", size=ui(13.5)),
+                        on_click=lambda e: switch_tab("register"),
+                    ),
+                ], spacing=ui(8), horizontal_alignment=ft.CrossAxisAlignment.CENTER)
+
+            if mode == "official":
+                username = ft.TextField(
+                    label="Staff username",
+                    width=450,
+                    height=ui(52),
+                    text_size=ui(14),
+                    bgcolor=FIELD_BG,
+                    border_color=BORDER,
+                    on_submit=lambda e: sign_in_official(e, username, password, error_text),
+                )
+                password = ft.TextField(
+                    label="Password",
+                    password=True,
+                    can_reveal_password=True,
+                    width=450,
+                    height=ui(52),
+                    text_size=ui(14),
+                    bgcolor=FIELD_BG,
+                    border_color=BORDER,
+                    on_submit=lambda e: sign_in_official(e, username, password, error_text),
+                )
+                return ft.Column([
+                    common_header("Official access", "Authorized barangay officials and staff only."),
+                    ft.Container(height=ui(8)), username, password,
+                    ft.Button(content=ft.Text("Sign In as Official", size=ui(14.5)), bgcolor=NAVY, color="white", height=ui(46), width=450, on_click=lambda e: sign_in_official(e, username, password, error_text)),
+                    error_text,
+                ], spacing=ui(10), horizontal_alignment=ft.CrossAxisAlignment.CENTER)
+
+            name = ft.TextField(label="Full name", width=450, height=ui(52), text_size=ui(14), bgcolor=FIELD_BG, border_color=BORDER)
+            email = ft.TextField(label="Email", hint_text="resident@example.com", width=450, height=ui(52), text_size=ui(14), bgcolor=FIELD_BG, border_color=BORDER)
+            password = ft.TextField(label="Password", password=True, can_reveal_password=True, width=450, height=ui(52), text_size=ui(14), bgcolor=FIELD_BG, border_color=BORDER)
+            confirm = ft.TextField(
+                label="Confirm password",
+                password=True,
+                can_reveal_password=True,
+                width=450,
+                height=ui(52),
+                text_size=ui(14),
+                bgcolor=FIELD_BG,
+                border_color=BORDER,
+                on_submit=lambda e: register_resident(e, name, email, password, confirm, error_text),
             )
-            tab_boxes[role] = box
-            return box
+            return ft.Column([
+                common_header("Create resident account", "Optional: create an account to keep your complaint history available whenever you sign in."),
+                ft.Container(height=ui(6)), name, email, password, confirm,
+                ft.Button(content=ft.Text("Create Account", size=ui(14.5)), bgcolor=NAVY, color="white", height=ui(46), width=450, on_click=lambda e: register_resident(e, name, email, password, confirm, error_text)),
+                error_text,
+                ft.TextButton(content=ft.Text("Back to Resident Access", size=ui(13.5)), on_click=lambda e: switch_tab("resident")),
+            ], spacing=ui(9), horizontal_alignment=ft.CrossAxisAlignment.CENTER)
 
-        tab_row = ft.Row(
-            [
-                make_tab("resident", "Resident Access", radius=ft.BorderRadius.only(top_left=8, bottom_left=8, top_right=0, bottom_right=0)),
-                make_tab("admin", "Official Login", radius=ft.BorderRadius.all(0)),
-                make_tab("register", "Register Admin", radius=ft.BorderRadius.only(top_left=0, bottom_left=0, top_right=8, bottom_right=8)),
-            ],
-            spacing=0,
-        )
-        paint_tabs()
-        rebuild_form()
+        tabs_holder.content = build_tabs()
+        body_holder.content = build_auth_body()
 
-        logo = ft.Container(
-            width=56,
-            height=56,
-            border_radius=14,
-            bgcolor=NAVY,
-            alignment=ft.Alignment.CENTER,
-            content=ico("account_balance", size=28, color="white"),
+        auth_card = ft.Container(
+            width=520,
+            bgcolor=CARD,
+            border=ft.Border.all(1, BORDER),
+            border_radius=12,
+            padding=30,
+            content=ft.Column(
+                [
+                    tabs_holder,
+                    ft.Container(height=ui(10)),
+                    ft.Container(content=body_holder),
+                    ft.Container(height=ui(12)),
+                    ft.Divider(color=BORDER, height=ui(12)),
+                    ft.Container(
+                        padding=ft.Padding.only(top=4, bottom=2),
+                        content=ft.Text(
+                            "RA 10173 · Private case access",
+                            size=ui(9.5),
+                            color=MUTED,
+                            text_align=ft.TextAlign.CENTER,
+                        ),
+                    ),
+                ],
+                spacing=0,
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
         )
 
         return ft.Container(
             expand=True,
-            bgcolor="#F1F5F9",
+            bgcolor=BG,
+            padding=20,
             alignment=ft.Alignment.CENTER,
-            padding=24,
-            content=ft.Column(
-                [
-                    ft.Container(
-                        width=460,
-                        border_radius=16,
-                        bgcolor="white",
-                        border=ft.Border.all(1, "#E8EEF4"),
-                        padding=ft.Padding.only(left=36, right=36, top=36, bottom=28),
-                        shadow=ft.BoxShadow(
-                            spread_radius=0,
-                            blur_radius=28,
-                            color="#0F172A14",
-                            offset=ft.Offset(0, 10),
-                        ),
-                        content=ft.Column(
-                            [
-                                logo,
-                                ft.Text("BRGYSentiSense", size=24, weight=ft.FontWeight.BOLD, color=TEXT_DARK),
-                                ft.Text("Barangay Decision Support System", size=13, color=TEXT_MUTED),
-                                ft.Container(height=6),
-                                ft.Container(height=1, bgcolor="#E2E8F0"),
-                                ft.Container(height=6),
-                                tab_row,
-                                ft.Container(height=10),
-                                form_body,
-                                message,
-                                ft.Container(height=8),
-                                ft.Text(
-                                    "Data Privacy Act of 2012 (RA 10173) compliant.",
-                                    size=11,
-                                    color=TEXT_MUTED,
-                                    text_align=ft.TextAlign.CENTER,
-                                ),
-                            ],
-                            spacing=8,
-                            tight=True,
-                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
-                    ),
-                ],
-                alignment=ft.MainAxisAlignment.CENTER,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=0,
-                scroll=ft.ScrollMode.AUTO,
-                expand=True,
-            ),
+            content=auth_card,
         )
 
     def set_active_view(view_name):
-        nonlocal current_user
+        current_view["name"] = view_name
+        admin_refresh_generation["value"] += 1
+        if view_name == "admin" and not session_user.get("user"):
+            content_area.content = build_gateway_view()
+            page.update()
+            return
+        if view_name == "resident" and not resident_user.get("user") and resident_access.get("mode") != "guest":
+            content_area.content = build_gateway_view()
+            page.update()
+            return
         if view_name == "admin":
             content_area.content = build_admin_dashboard()
         elif view_name == "resident":
             content_area.content = build_resident_portal()
         else:
             content_area.content = build_gateway_view()
-            current_user = None   # Clear user on logout
         page.update()
 
     page.add(content_area)
     init_view = os.environ.get("BRGY_INITIAL_VIEW", "gateway").lower()
     if len(sys.argv) > 1 and sys.argv[1].lower() in ("resident", "admin", "gateway"):
         init_view = sys.argv[1].lower()
-    try:
-        set_active_view(init_view)
-    except Exception as exc:
-        import traceback
-        traceback.print_exc()
-        content_area.content = ft.Container(
-            expand=True,
-            alignment=ft.Alignment.CENTER,
-            content=ft.Text(f"Unable to load the interface:\n{exc}", color="#F87171", text_align=ft.TextAlign.CENTER),
-        )
-        page.update()
+    set_active_view(init_view)
 
-def launch_flet_dashboard(target_main, app_title="Barangay SentiSense", preferred_port=8550):
-    """
-    Intelligent launcher for Barangay SentiSense Flet apps:
-    - On Local Windows / desktop with GUI display: launches native popup Flet desktop window.
-    - On Remote Headless Linux Server (SSH): runs web server on dedicated port and prints clickable URL with instructions.
-    """
+def launch_flet_dashboard(target_main, app_title="Barangay Decision Support System", preferred_port=8550):
+    """Run Barangay Decision Support System locally and avoid crashing when port 8550 is busy."""
     import socket
-    has_display = os.environ.get("DISPLAY") is not None or sys.platform in ("win32", "darwin")
 
-    if has_display:
-        print(f"\n[FLET] Opening Native Desktop Window for {app_title}...", flush=True)
-        ft.run(target_main, view=ft.AppView.FLET_APP)
+    raw_port = os.environ.get("PORT") or os.environ.get("FLET_SERVER_PORT")
+    is_cloud = bool(os.environ.get("PORT") or os.environ.get("FLET_FORCE_WEB_SERVER"))
+
+    try:
+        requested_port = int(raw_port) if raw_port else int(preferred_port)
+    except (TypeError, ValueError):
+        requested_port = int(preferred_port)
+
+    if is_cloud:
+        # Keep cloud-compatible behavior when a hosting platform provides PORT.
+        chosen_port = requested_port
+        host = os.environ.get("HOST") or os.environ.get("FLET_SERVER_IP") or "0.0.0.0"
     else:
-        # Headless mode on remote Linux server (e.g. hpc.cspc.edu.ph SSH)
-        chosen_port = preferred_port
-        for p in [preferred_port, preferred_port + 1, preferred_port + 2, 8560, 8565]:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                try:
-                    s.bind(("0.0.0.0", p))
-                    chosen_port = p
-                    break
-                except OSError:
-                    continue
+        # Local-only by default. Search for the first genuinely free port.
+        host = os.environ.get("HOST") or os.environ.get("FLET_SERVER_IP") or "127.0.0.1"
+        candidate_ports = [
+            requested_port,
+            requested_port + 1,
+            requested_port + 2,
+            requested_port + 3,
+            requested_port + 4,
+            8560,
+            8565,
+        ]
 
-        print("\n" + "=" * 70, flush=True)
-        print(f"🏛️  {app_title.upper()}", flush=True)
-        print("=" * 70, flush=True)
-        print("ℹ️  Connected to Remote SSH Linux Server (hpc.cspc.edu.ph).", flush=True)
-        print("   Because the remote server is headless (no display), the Flet UI is hosted at:\n", flush=True)
-        print(f"   👉 URL: http://localhost:{chosen_port}", flush=True)
-        print(f"   👉 Or open via the VS Code 'Ports' tab (Port {chosen_port})", flush=True)
-        print("\n💡 TIPS:", flush=True)
-        print("   • Ctrl + Click the link above to open it directly in your browser.", flush=True)
-        print("   • If you want an AUTOMATIC POP-UP WINDOW (Native Desktop App):", flush=True)
-        print("     Run this command in the local terminal of your laptop (CMD / PowerShell).", flush=True)
-        print("=" * 70 + "\n", flush=True)
-        ft.run(target_main, view=ft.AppView.WEB_BROWSER, port=chosen_port, host="0.0.0.0")
+        chosen_port = None
+        for candidate in candidate_ports:
+            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                # Do NOT enable SO_REUSEADDR here on Windows. It can make a busy
+                # port appear available during the probe even though Uvicorn
+                # cannot actually bind to it afterwards.
+                probe.bind((host, candidate))
+                chosen_port = candidate
+                break
+            except OSError:
+                continue
+            finally:
+                probe.close()
+
+        if chosen_port is None:
+            print(
+                "\n[PORT ERROR] Could not find a free local port.\n"
+                "Close old Barangay Decision Support System/Python terminals and try again.\n",
+                flush=True,
+            )
+            return
+
+        if chosen_port != requested_port:
+            print(
+                f"\n[PORT NOTICE] Port {requested_port} is already in use. "
+                f"Using port {chosen_port} instead.",
+                flush=True,
+            )
+
+    local_display_host = "127.0.0.1" if host == "0.0.0.0" else host
+    print(
+        f"\n[FLET] {app_title}\n"
+        f"[FLET] Open: http://{local_display_host}:{chosen_port}\n",
+        flush=True,
+    )
+
+    ft.run(
+        target_main,
+        view=ft.AppView.WEB_BROWSER,
+        port=chosen_port,
+        host=host,
+    )
+
 
 if __name__ == "__main__":
-    launch_flet_dashboard(main, app_title="Barangay SentiSense - System Prototype", preferred_port=8550)
+    launch_flet_dashboard(
+        main,
+        app_title="Barangay Decision Support System - Responsive Web Prototype",
+        preferred_port=8550,
+    )

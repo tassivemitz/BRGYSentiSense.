@@ -6,7 +6,7 @@ This upgrade keeps SQLite for the thesis prototype, but reorganizes the database
 
 - **No destructive startup seeding.** `init_db()` never deletes complaints.
 - **Automatic backup before first schema upgrade.** Existing `barangai.db` is copied to `db_backups/`.
-- **One shared database layer.** Both Flet (`prototype_main.py`) and Streamlit (`web_dashboard.py`) use `database.py`.
+- **One shared database layer.** The Flet prototype (`prototype_main.py`) uses `database.py`.
 - **Standard new case IDs:** `BRGY-YYYY-000001`.
 - **Normalized AI predictions:** multiple mBERT/XLM-R/TF-IDF predictions can be stored for the same complaint in `classifications`.
 - **Case audit trail:** every status change is stored in `case_status_history`.
@@ -36,7 +36,7 @@ This upgrade keeps SQLite for the thesis prototype, but reorganizes the database
 ## How to use
 
 1. Put `database.py` beside your existing Python files.
-2. Replace `prototype_main.py`, `web_dashboard.py`, and `rag_service.py` with the upgraded copies in this folder.
+2. Replace `prototype_main.py` and `rag_service.py` with the upgraded copies in this folder.
 3. Run:
 
 ```bash
@@ -69,6 +69,6 @@ This **never deletes rows where `is_demo=0`**.
 
 ## Important for Chapter 4
 
-Do not write RAGAS, Kappa, mBERT, or XLM-R metrics directly into the UI. Store the actual experiment/evaluation results in the database. The upgraded Streamlit telemetry tab already shows `Not evaluated` when no real evidence has been recorded.
+Do not write RAGAS, Kappa, mBERT, or XLM-R metrics directly into the UI. Store the actual experiment/evaluation results in the database. The Flet Validation tab shows `Not evaluated` when no real evidence has been recorded.
 
 `rag_service.py` no longer returns fabricated `0.93 / 0.91 / 0.94` RAGAS constants. Runtime inference and research evaluation are now separate.

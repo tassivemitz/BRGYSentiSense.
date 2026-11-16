@@ -21,9 +21,6 @@ if str(BASE_DIR) not in sys.path:
 
 # Pre-set environment to launch directly into the Resident Portal view
 os.environ["BRGY_INITIAL_VIEW"] = "resident"
-if any("streamlit" in arg for arg in sys.argv) or "STREAMLIT_SERVER_PORT" in os.environ:
-    print("[INFO] resident_dashboard.py is a Flet application. For Streamlit web view, please run: streamlit run web_dashboard.py", file=sys.stderr)
-    sys.exit(0)
 
 from prototype_main import main, launch_flet_dashboard
 

@@ -16,3 +16,8 @@ db_backups/
 db_upgrade_temp/
 *.log
 prototype_main_before_db_upgrade.py
+repomix-output.xml
+*.bak
+ui_preferences.json
+sector_training_dataset/
+*.pdf

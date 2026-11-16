@@ -4,10 +4,10 @@ Goals
 -----
 * Preserve existing ``barangai.db`` data (no destructive reseeding on startup).
 * Keep the legacy ``complaints`` / ``accuracy_ratings`` tables compatible with
-  the existing Flet and Streamlit screens.
+  the Flet prototype (``prototype_main.py``).
 * Add normalized tables for model predictions, RAG evidence/evaluations,
   case-status history, users, model experiments, and audit events.
-* Provide one shared API to both ``prototype_main.py`` and ``web_dashboard.py``.
+* Provide one shared API to ``prototype_main.py`` and the training notebook.
 
 The schema intentionally remains SQLite-friendly for the thesis prototype.  The
 same logical model can later be moved to PostgreSQL with only the repository /
@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import shutil
 import sqlite3
 from contextlib import contextmanager
@@ -30,7 +31,7 @@ from typing import Any, Iterable, Iterator
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("BRGY_DB_PATH", BASE_DIR / "barangai.db"))
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 SECTORS = (
     "Health & Sanitation",
@@ -224,6 +225,7 @@ def init_db() -> None:
         )
         # Non-destructive ALTERs for databases created by the older code.
         _add_column_if_missing(conn, "complaints", "resident_token TEXT")
+        _add_column_if_missing(conn, "complaints", "resident_user_id INTEGER")
         _add_column_if_missing(conn, "complaints", "source TEXT NOT NULL DEFAULT 'Resident_Portal'")
         _add_column_if_missing(conn, "complaints", "is_demo INTEGER NOT NULL DEFAULT 0")
         _add_column_if_missing(conn, "complaints", "updated_at TEXT")
@@ -263,8 +265,12 @@ def init_db() -> None:
         _add_column_if_missing(conn, "users", "hashed_password TEXT")
         _add_column_if_missing(conn, "users", "role TEXT")
         _add_column_if_missing(conn, "users", "full_name TEXT")
+        _add_column_if_missing(conn, "users", "display_name TEXT")
+        _add_column_if_missing(conn, "users", "email TEXT")
         _add_column_if_missing(conn, "users", "designation TEXT")
         _add_column_if_missing(conn, "users", "profile_picture TEXT")
+        _add_column_if_missing(conn, "users", "profile_image TEXT")
+        _add_column_if_missing(conn, "users", "is_active INTEGER NOT NULL DEFAULT 1")
         _add_column_if_missing(conn, "users", "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP")
 
         conn.execute(
@@ -474,6 +480,21 @@ def init_db() -> None:
         for sql in index_statements:
             conn.execute(sql)
 
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS evaluation_assignments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pack_id TEXT NOT NULL,
+                case_code TEXT NOT NULL,
+                evaluator_group TEXT NOT NULL,
+                assigned_at TEXT NOT NULL,
+                completed_at TEXT,
+                UNIQUE(pack_id, case_code, evaluator_group)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_eval_assign_pack ON evaluation_assignments(pack_id)")
+
         _migrate_legacy_rows(conn)
 
         conn.execute(
@@ -487,6 +508,8 @@ def init_db() -> None:
         conn.commit()
     finally:
         conn.close()
+    seed_chapter4_experiments()
+    register_default_knowledge_sources()
 
 
 def _migrate_legacy_rows(conn: sqlite3.Connection) -> None:
@@ -594,13 +617,49 @@ def log_audit(
     entity_id: Any = None,
     details: Any = None,
 ) -> None:
+    created_at = _now()
     conn.execute(
         """
         INSERT INTO audit_logs(actor, action, entity_type, entity_id, details_json, created_at)
         VALUES (?,?,?,?,?,?)
         """,
-        (actor, action, entity_type, str(entity_id) if entity_id is not None else None, _json_dumps(details), _now()),
+        (actor, action, entity_type, str(entity_id) if entity_id is not None else None, _json_dumps(details), created_at),
     )
+    activity = [
+        f"[WEB ACTIVITY] {created_at}",
+        action,
+        f"actor={actor or 'system'}",
+    ]
+    if entity_id is not None:
+        activity.append(f"{entity_type}#{entity_id}")
+    if isinstance(details, dict):
+        case_code = details.get("case_code")
+        if case_code:
+            activity.append(f"case={case_code}")
+        old_status = details.get("old_status")
+        new_status = details.get("new_status")
+        if old_status is not None and new_status is not None:
+            activity.append(f"status={old_status} -> {new_status}")
+    print(" | ".join(activity), flush=True)
+
+
+def get_audit_logs(limit: int = 50) -> list[dict[str, Any]]:
+    """Return the most recent audit records first."""
+    limit = max(0, int(limit))
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, actor, action, entity_type, entity_id, details_json, created_at
+            FROM audit_logs
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
 
 
 def _insert_classification(
@@ -678,7 +737,103 @@ def _insert_rag_recommendation(
             _now(),
         ),
     )
-    return int(cur.lastrowid)
+    recommendation_id = int(cur.lastrowid)
+
+    # Store RAGAS metrics if available in the action plan
+    ragas_data = action_plan.get("ragas") or action_plan.get("ragas_metrics")
+    if ragas_data:
+        faithfulness = ragas_data.get("faithfulness")
+        answer_relevance = ragas_data.get("answer_relevance")
+        context_precision = ragas_data.get("context_precision")
+
+        # Only store if we have valid RAGAS scores
+        if any(v is not None for v in [faithfulness, answer_relevance, context_precision]):
+            record_rag_evaluation(
+                recommendation_id=recommendation_id,
+                faithfulness=faithfulness,
+                answer_relevance=answer_relevance,
+                context_precision=context_precision,
+                evaluator_method=str(ragas_data.get("evaluator_method") or "word-overlap heuristic"),
+                notes="Auto-stored during recommendation creation",
+                conn=conn  # Pass the existing connection to avoid nested transaction issues
+            )
+
+    return recommendation_id
+
+
+def generate_tracking_pin(length: int = 6) -> str:
+    """Return a one-time numeric PIN. Only a hash of this value is stored."""
+    return "".join(str(secrets.randbelow(10)) for _ in range(max(4, int(length))))
+
+
+def hash_tracking_pin(pin: str) -> str:
+    digest = hashlib.sha256((pin or "").strip().encode("utf-8")).hexdigest()
+    return f"pin-sha256${digest}"
+
+
+def _tracking_pin_matches(pin: str, stored: str | None) -> bool:
+    if not stored:
+        return False
+    pin = (pin or "").strip()
+    expected = hash_tracking_pin(pin)
+    if stored.startswith("pin-sha256$"):
+        return hmac.compare_digest(stored, expected)
+    return hmac.compare_digest(str(stored), pin)
+
+
+def get_case_by_tracking(case_code: str, pin: str) -> dict[str, Any] | None:
+    code = (case_code or "").strip().upper()
+    if not code or not (pin or "").strip():
+        return None
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            "SELECT * FROM complaints WHERE UPPER(case_code)=? LIMIT 1",
+            (code,),
+        ).fetchone()
+        if row is None or not _tracking_pin_matches(pin, row["resident_token"]):
+            return None
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def link_case_to_resident(case_code: str, pin: str, resident_user_id: int) -> bool:
+    case = get_case_by_tracking(case_code, pin)
+    if not case:
+        raise ValueError("Case ID or tracking PIN is incorrect.")
+    with transaction() as conn:
+        cols = _columns(conn, "complaints")
+        if "resident_user_id" not in cols:
+            return False
+        conn.execute(
+            "UPDATE complaints SET resident_user_id=?, updated_at=? WHERE id=?",
+            (int(resident_user_id), _now(), case["id"]),
+        )
+    return True
+
+
+def get_case_history(case_id_or_code: int | str) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        complaint = conn.execute(
+            "SELECT id FROM complaints WHERE id=? OR case_code=? LIMIT 1",
+            (case_id_or_code, str(case_id_or_code)),
+        ).fetchone()
+        if not complaint:
+            return []
+        rows = conn.execute(
+            """
+            SELECT old_status, new_status, changed_by, notes, changed_at
+            FROM case_status_history
+            WHERE complaint_id=?
+            ORDER BY changed_at ASC, id ASC
+            """,
+            (complaint["id"],),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
 
 
 def create_complaint(
@@ -687,12 +842,21 @@ def create_complaint(
     *,
     submitted_by: str = "Resident User",
     resident_token: str | None = None,
+    resident_user_id: int | None = None,
     source: str = "Resident_Portal",
     is_demo: bool = False,
 ) -> str:
     """Insert a resident complaint plus normalized prediction/RAG records atomically."""
     if not raw_text or not raw_text.strip():
         raise ValueError("raw_text is required")
+
+    from pii_anonymizer import anonymize_text
+
+    scrub = anonymize_text(raw_text)
+    raw_text = scrub["text"]
+    classification = dict(classification or {})
+    classification["pii_engine"] = scrub.get("engine")
+    classification["pii_entities"] = scrub.get("entities") or []
 
     now = _now()
     sector = _canonical_sector(classification.get("sector"))
@@ -707,37 +871,52 @@ def create_complaint(
     precedent = classification.get("precedent")
 
     with transaction() as conn:
+        cols = _columns(conn, "complaints")
+        insert_cols = [
+            "case_code", "raw_text", "sector", "sentiment", "score", "priority",
+            "confidence", "model", "tags", "precedent", "status",
+            "submitted_by", "submitted_at", "resident_token", "source", "is_demo", "updated_at",
+        ]
+        values: list[Any] = [
+            None,
+            raw_text.strip(),
+            sector,
+            sentiment,
+            classification.get("score"),
+            priority,
+            confidence_text,
+            classification.get("model") or classification.get("model_name") or "BRGYSentiSense Classifier",
+            tags,
+            precedent,
+            "Pending",
+            submitted_by,
+            now,
+            resident_token,
+            source,
+            1 if is_demo else 0,
+            now,
+        ]
+        if "resident_user_id" in cols:
+            insert_cols.append("resident_user_id")
+            values.append(resident_user_id)
+        placeholders = ",".join("?" for _ in insert_cols)
         cur = conn.execute(
-            """
-            INSERT INTO complaints(
-                case_code, raw_text, sector, sentiment, score, priority,
-                confidence, model, tags, precedent, status,
-                submitted_by, submitted_at, resident_token, source, is_demo, updated_at
-            ) VALUES (NULL,?,?,?,?,?,?,?,?,?,'Pending',?,?,?,?,?,?)
-            """,
-            (
-                raw_text.strip(),
-                sector,
-                sentiment,
-                classification.get("score"),
-                priority,
-                confidence_text,
-                classification.get("model") or classification.get("model_name") or "BRGYSentiSense Classifier",
-                tags,
-                precedent,
-                submitted_by,
-                now,
-                resident_token,
-                source,
-                1 if is_demo else 0,
-                now,
-            ),
+            f"INSERT INTO complaints({', '.join(insert_cols)}) VALUES ({placeholders})",
+            values,
         )
         complaint_id = int(cur.lastrowid)
         case_code = f"BRGY-{datetime.now().year}-{complaint_id:06d}"
         conn.execute("UPDATE complaints SET case_code=? WHERE id=?", (case_code, complaint_id))
 
         classification_id = _insert_classification(conn, complaint_id, classification)
+        for vote in classification.get("model_votes") or []:
+            if not isinstance(vote, dict):
+                continue
+            vote_name = str(vote.get("model") or vote.get("model_name") or "").strip()
+            primary_name = str(classification.get("model") or classification.get("model_name") or "").strip()
+            if vote_name and vote_name == primary_name:
+                continue
+            _insert_classification(conn, complaint_id, vote, is_primary=False)
         action_plan = classification.get("action_plan")
         if isinstance(action_plan, dict) and action_plan:
             recommendation_id = _insert_rag_recommendation(conn, complaint_id, classification_id, action_plan)
@@ -803,6 +982,30 @@ def add_classification(
             )
         log_audit(conn, actor="system", action="add_classification", entity_type="complaint", entity_id=complaint["id"], details={"classification_id": cid})
         return cid
+
+
+def list_classifications_for_case(case_id_or_code: int | str) -> list[dict[str, Any]]:
+    """Return every stored model vote for a complaint, primary first."""
+    conn = get_connection()
+    try:
+        token = str(case_id_or_code)
+        if token.isdigit():
+            complaint = conn.execute("SELECT id FROM complaints WHERE id=?", (int(token),)).fetchone()
+        else:
+            complaint = conn.execute("SELECT id FROM complaints WHERE case_code=?", (token,)).fetchone()
+        if not complaint:
+            return []
+        rows = conn.execute(
+            """
+            SELECT * FROM classifications
+            WHERE complaint_id=?
+            ORDER BY is_primary DESC, id ASC
+            """,
+            (complaint["id"],),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        conn.close()
 
 
 def list_complaints(*, include_demo: bool = True) -> list[dict[str, Any]]:
@@ -939,7 +1142,70 @@ def record_human_evaluation(
             ),
         )
         log_audit(conn, actor=evaluator_group, action="submit_evaluation", entity_type="complaint", entity_id=case_code)
+        conn.execute(
+            """
+            UPDATE evaluation_assignments
+            SET completed_at=?
+            WHERE case_code=? AND evaluator_group=? AND completed_at IS NULL
+            """,
+            (now, case_code, evaluator_group),
+        )
         return int(cur.lastrowid)
+
+
+def list_feedback_entries(limit: int = 200) -> list[dict[str, Any]]:
+    """Return human/intervenor evaluation rows for the admin Feedback Logs tab."""
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                he.id,
+                he.case_code,
+                he.evaluator_group,
+                he.evaluator_token,
+                he.sentiment_accuracy,
+                he.sector_correctness,
+                he.recommendation_relevance,
+                he.system_usability,
+                he.feedback_notes,
+                he.created_at,
+                c.raw_text,
+                c.sector,
+                c.sentiment,
+                c.priority,
+                c.status
+            FROM human_evaluations he
+            LEFT JOIN complaints c ON c.case_code = he.case_code
+            ORDER BY he.created_at DESC, he.id DESC
+            LIMIT ?
+            """,
+            (int(limit),),
+        ).fetchall()
+        entries: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            notes = (item.get("feedback_notes") or "").strip()
+            item["notes"] = notes
+            item["comment"] = notes
+            item["message"] = notes
+            item["evaluator"] = item.get("evaluator_group") or "Evaluator"
+            item["created"] = item.get("created_at") or ""
+            item["timestamp"] = item.get("created_at") or ""
+            avg_vals = [
+                item.get("sentiment_accuracy"),
+                item.get("sector_correctness"),
+                item.get("recommendation_relevance"),
+                item.get("system_usability"),
+            ]
+            numeric = [float(v) for v in avg_vals if v is not None]
+            item["average"] = round(sum(numeric) / len(numeric), 2) if numeric else 0.0
+            entries.append(item)
+        return entries
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
 
 
 def get_evaluation_stats() -> dict[str, Any]:
@@ -974,7 +1240,8 @@ def get_evaluation_stats() -> dict[str, Any]:
             "overall_avg": overall,
             "avg_overall": overall,
             # Kappa requires paired/multi-rater label data; never fabricate it.
-            "cohen_kappa": None,
+            "cohen_kappa": compute_cohen_kappa(),
+            "kappa": get_kappa_stats(),
         }
     finally:
         conn.close()
@@ -989,6 +1256,7 @@ def record_rag_evaluation(
     evaluator_method: str = "RAGAS",
     evaluator_version: str | None = None,
     notes: str = "",
+    conn: sqlite3.Connection | None = None,
 ) -> int:
     for name, value in {
         "faithfulness": faithfulness,
@@ -997,7 +1265,31 @@ def record_rag_evaluation(
     }.items():
         if value is not None and not 0 <= float(value) <= 1:
             raise ValueError(f"{name} must be in [0, 1]")
-    with transaction() as conn:
+
+    # If no connection provided, use transaction context manager (for standalone calls)
+    if conn is None:
+        with transaction() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO rag_evaluations(
+                    recommendation_id, faithfulness, answer_relevance, context_precision,
+                    evaluator_method, evaluator_version, notes, evaluated_at
+                ) VALUES (?,?,?,?,?,?,?,?)
+                """,
+                (
+                    recommendation_id,
+                    faithfulness,
+                    answer_relevance,
+                    context_precision,
+                    evaluator_method,
+                    evaluator_version,
+                    notes,
+                    _now(),
+                ),
+            )
+            return int(cur.lastrowid)
+    else:
+        # Use existing connection (for nested calls within a transaction)
         cur = conn.execute(
             """
             INSERT INTO rag_evaluations(
@@ -1036,6 +1328,67 @@ def get_rag_evaluation_stats() -> dict[str, Any]:
             "faithfulness": float(row["faithfulness"]) if row["faithfulness"] is not None else None,
             "answer_relevance": float(row["answer_relevance"]) if row["answer_relevance"] is not None else None,
             "context_precision": float(row["context_precision"]) if row["context_precision"] is not None else None,
+        }
+    finally:
+        conn.close()
+
+
+def get_latest_rag_evaluation(recommendation_id: int) -> dict[str, Any] | None:
+    """Get the most recent RAGAS evaluation for a recommendation."""
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT faithfulness, answer_relevance, context_precision, evaluator_method, evaluated_at
+            FROM rag_evaluations
+            WHERE recommendation_id = ?
+            ORDER BY evaluated_at DESC
+            LIMIT 1
+            """,
+            (recommendation_id,)
+        ).fetchone()
+
+        if row is None:
+            return None
+
+        return {
+            "faithfulness": float(row["faithfulness"]) if row["faithfulness"] is not None else None,
+            "answer_relevance": float(row["answer_relevance"]) if row["answer_relevance"] is not None else None,
+            "context_precision": float(row["context_precision"]) if row["context_precision"] is not None else None,
+            "evaluator_method": row["evaluator_method"],
+            "evaluated_at": row["evaluated_at"]
+        }
+    finally:
+        conn.close()
+
+
+def get_latest_rag_evaluation_for_case(case_code: str) -> dict[str, Any] | None:
+    """Return the newest stored RAGAS row for a case, or None if unevaluated."""
+    if not case_code:
+        return None
+    conn = get_connection()
+    try:
+        row = conn.execute(
+            """
+            SELECT e.faithfulness, e.answer_relevance, e.context_precision,
+                   e.evaluator_method, e.evaluated_at
+            FROM rag_evaluations e
+            JOIN rag_recommendations r ON r.id = e.recommendation_id
+            JOIN complaints c ON c.id = r.complaint_id
+            WHERE c.case_code = ?
+            ORDER BY e.evaluated_at DESC, e.id DESC
+            LIMIT 1
+            """,
+            (case_code,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "faithfulness": float(row["faithfulness"]) if row["faithfulness"] is not None else None,
+            "answer_relevance": float(row["answer_relevance"]) if row["answer_relevance"] is not None else None,
+            "context_precision": float(row["context_precision"]) if row["context_precision"] is not None else None,
+            "evaluator_method": row["evaluator_method"],
+            "evaluated_at": row["evaluated_at"],
         }
     finally:
         conn.close()
@@ -1231,6 +1584,313 @@ def get_model_benchmark_summary() -> list[dict[str, Any]]:
     finally:
         conn.close()
 
+
+def _paired_rubric_by_case() -> dict[str, dict[str, list[int]]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT case_code, evaluator_group, sentiment_accuracy, sector_correctness,
+                   recommendation_relevance, system_usability, created_at
+            FROM human_evaluations
+            ORDER BY case_code, created_at, id
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    by_case: dict[str, dict[str, list[int]]] = {}
+    for row in rows:
+        case = str(row["case_code"] or "")
+        group = str(row["evaluator_group"] or "Evaluator")
+        labels = [
+            int(row["sentiment_accuracy"]),
+            int(row["sector_correctness"]),
+            int(row["recommendation_relevance"]),
+            int(row["system_usability"]),
+        ]
+        by_case.setdefault(case, {})
+        if group not in by_case[case]:
+            by_case[case][group] = labels
+    return by_case
+
+
+def compute_cohen_kappa() -> float | None:
+    """Quadratic weighted κ from two rater groups on the same cases."""
+    from annotation_workflow import rubric_quadratic_kappa
+
+    return rubric_quadratic_kappa(_paired_rubric_by_case()).get("cohen_kappa")
+
+
+def load_annotation_agreement(path: Path | None = None) -> dict[str, Any] | None:
+    report_path = path or (BASE_DIR / "results" / "annotation_agreement.json")
+    if not report_path.is_file():
+        return None
+    try:
+        payload = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("kappa_overall") is None and not payload.get("kappa"):
+        return None
+    return payload
+
+
+def get_kappa_stats() -> dict[str, Any]:
+    from annotation_workflow import KAPPA_THRESHOLD, rubric_quadratic_kappa
+
+    rubric = rubric_quadratic_kappa(_paired_rubric_by_case())
+    annotation = load_annotation_agreement()
+    annotation_overall = None if annotation is None else annotation.get("kappa_overall")
+    return {
+        "threshold": KAPPA_THRESHOLD,
+        "rubric": rubric,
+        "annotation": annotation,
+        "annotation_kappa": annotation_overall,
+        "cohen_kappa": rubric.get("cohen_kappa"),
+    }
+
+
+def get_priority_heatmap() -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT sector, priority, COUNT(*) AS cnt
+            FROM complaints
+            WHERE COALESCE(is_demo, 0)=0
+            GROUP BY sector, priority
+            """
+        ).fetchall()
+        counts: dict[str, dict[str, int]] = {s: {p: 0 for p in PRIORITIES} for s in SECTORS}
+        for row in rows:
+            sector = _canonical_sector(row["sector"])
+            priority = str(row["priority"] or "Medium")
+            if priority not in PRIORITIES:
+                priority = "Medium"
+            counts[sector][priority] += int(row["cnt"] or 0)
+        return [{"sector": sector, **counts[sector]} for sector in SECTORS]
+    finally:
+        conn.close()
+
+
+def assign_evaluation_pack(
+    n: int = 30,
+    *,
+    evaluator_groups: tuple[str, ...] = ("Administrator", "Domain Expert"),
+    seed: int = 42,
+) -> dict[str, Any]:
+    import random
+
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT case_code FROM complaints
+            WHERE case_code IS NOT NULL AND TRIM(case_code) != ''
+            ORDER BY id DESC
+            """
+        ).fetchall()
+        codes = [r["case_code"] for r in rows]
+    finally:
+        conn.close()
+    if not codes:
+        return {"pack_id": None, "assigned": 0, "requested": n, "cases": []}
+    rng = random.Random(seed)
+    sample = codes[:]
+    rng.shuffle(sample)
+    sample = sample[: min(n, len(sample))]
+    pack_id = f"PACK-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    now = _now()
+    with transaction() as conn:
+        for case_code in sample:
+            for group in evaluator_groups:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO evaluation_assignments(
+                        pack_id, case_code, evaluator_group, assigned_at
+                    ) VALUES (?,?,?,?)
+                    """,
+                    (pack_id, case_code, group, now),
+                )
+    return {"pack_id": pack_id, "assigned": len(sample), "requested": n, "cases": sample}
+
+
+def list_evaluation_pack(pack_id: str | None = None) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        if pack_id:
+            rows = conn.execute(
+                "SELECT * FROM evaluation_assignments WHERE pack_id=? ORDER BY id",
+                (pack_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM evaluation_assignments
+                WHERE pack_id = (
+                    SELECT pack_id FROM evaluation_assignments ORDER BY assigned_at DESC, id DESC LIMIT 1
+                )
+                ORDER BY id
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+
+
+def mark_evaluation_complete(case_code: str, evaluator_group: str) -> None:
+    with transaction() as conn:
+        conn.execute(
+            """
+            UPDATE evaluation_assignments
+            SET completed_at=?
+            WHERE case_code=? AND evaluator_group=? AND completed_at IS NULL
+            """,
+            (_now(), case_code, evaluator_group),
+        )
+
+
+def _experiment_exists(experiment_name: str) -> bool:
+    conn = get_connection()
+    try:
+        existing = conn.execute(
+            "SELECT COUNT(*) FROM model_experiments WHERE experiment_name=?",
+            (experiment_name,),
+        ).fetchone()[0]
+        return bool(existing)
+    except sqlite3.OperationalError:
+        return True
+    finally:
+        conn.close()
+
+
+def seed_chapter4_experiments() -> None:
+    """Load recorded Chapter 4 metrics into model_experiments once."""
+    metrics_path = BASE_DIR / "results" / "evaluation_metrics.json"
+    if metrics_path.exists() and not _experiment_exists("chapter4_manuscript_baseline"):
+        payload = json.loads(metrics_path.read_text(encoding="utf-8"))
+        dataset = payload.get("dataset") or {}
+        models = payload.get("models") or {}
+        for task_key, block in models.items():
+            if not isinstance(block, dict):
+                continue
+            experiment_id = create_model_experiment(
+                experiment_name="chapter4_manuscript_baseline",
+                model_name=str(block.get("champion_model") or "TF-IDF + Logistic Regression"),
+                model_version="manuscript-500",
+                task=str(block.get("target") or task_key),
+                dataset_name=str(dataset.get("source") or "manuscript_target_corpus_500.csv"),
+                dataset_size=int(dataset.get("total_rows") or 500),
+                train_size=int(dataset.get("train_rows") or 350),
+                validation_size=75,
+                test_size=int(dataset.get("test_rows") or 150),
+                split_strategy="70/15/15 held-out",
+                artifact_path=str(metrics_path),
+                completed_at=_now(),
+                notes="Loaded from results/evaluation_metrics.json (5-sector TF-IDF/LR baseline).",
+            )
+            record_model_metrics(
+                experiment_id,
+                {
+                    "accuracy": float(block.get("accuracy") or 0),
+                    "macro_precision": float(block.get("precision_macro") or 0),
+                    "macro_recall": float(block.get("recall_macro") or 0),
+                    "macro_f1": float(block.get("f1_macro") or 0),
+                },
+                split="test",
+            )
+    bench_path = BASE_DIR / "models" / "benchmark_report.json"
+    if bench_path.exists() and not _experiment_exists("chapter4_table7_transformer_70"):
+        payload = json.loads(bench_path.read_text(encoding="utf-8"))
+        for key, block in payload.items():
+            if not isinstance(block, dict):
+                continue
+            model_name = str(block.get("model_name") or key)
+            for task in ("sector", "sentiment"):
+                metrics = block.get(task) or {}
+                if not isinstance(metrics, dict) or "accuracy" not in metrics:
+                    continue
+                experiment_id = create_model_experiment(
+                    experiment_name="chapter4_table7_transformer_70",
+                    model_name=model_name,
+                    model_version="table7-70",
+                    task=task,
+                    dataset_name="transformer held-out (4 sectors, 70 cases)",
+                    dataset_size=70,
+                    test_size=70,
+                    split_strategy="held-out 70-case / 4-sector split (not the 500-record 5-sector split)",
+                    artifact_path=str(bench_path),
+                    completed_at=_now(),
+                    notes="Chapter 4 Table 7. Four-sector labels; Peace & Order was folded into Safety/General. Not a 5-sector comparison.",
+                )
+                record_model_metrics(
+                    experiment_id,
+                    {
+                        "accuracy": float(metrics.get("accuracy") or 0),
+                        "macro_precision": float(metrics.get("precision_macro") or 0),
+                        "macro_recall": float(metrics.get("recall_macro") or 0),
+                        "macro_f1": float(metrics.get("f1_macro") or 0),
+                    },
+                    split="test",
+                )
+
+
+def get_language_breakdown() -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            """
+            SELECT COALESCE(language, 'Unknown') AS language, COUNT(*) AS cnt
+            FROM classifications
+            WHERE is_primary=1 AND language IS NOT NULL AND TRIM(language) != ''
+            GROUP BY language
+            ORDER BY cnt DESC
+            """
+        ).fetchall()
+        total = sum(int(r["cnt"] or 0) for r in rows) or 1
+        return [
+            {
+                "language": r["language"],
+                "count": int(r["cnt"] or 0),
+                "pct": round(int(r["cnt"] or 0) * 100 / total),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def register_default_knowledge_sources() -> None:
+    kb_dir = BASE_DIR / "naga_knowledge_base"
+    if not kb_dir.exists():
+        return
+    conn = get_connection()
+    try:
+        existing_paths = {
+            str(row["source_path"])
+            for row in conn.execute("SELECT source_path FROM knowledge_sources WHERE source_path IS NOT NULL").fetchall()
+        }
+    except sqlite3.OperationalError:
+        existing_paths = set()
+    finally:
+        conn.close()
+    for path in sorted(kb_dir.glob("*.txt")):
+        if str(path) in existing_paths:
+            continue
+        register_knowledge_source(
+            title=path.stem.replace("_", " ").title(),
+            document_type="ordinance_extract",
+            source_path=str(path),
+            version_label="manuscript-kb",
+            is_verified=True,
+            verified_by="system",
+            content=path.read_text(encoding="utf-8"),
+        )
+
+
 def register_knowledge_source(
     *,
     title: str,
@@ -1421,10 +2081,13 @@ def _user_record(row: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any] | N
         "id": user_id,
         "username": username,
         "role": role,
+        "is_super_admin": role == "superadmin",
         "full_name": data.get("full_name") or data.get("display_name") or "",
+        "display_name": data.get("display_name") or data.get("full_name") or username,
         "designation": data.get("designation") or "",
         "profile_picture": data.get("profile_picture"),
         "created_at": data.get("created_at"),
+        "is_active": bool(data.get("is_active", 1)),
     }
 
 
@@ -1458,11 +2121,272 @@ def authenticate_user(username: str, password: str) -> dict[str, Any] | None:
         ).fetchone()
         if row is None:
             return None
+        if "is_active" in row.keys() and not bool(row["is_active"]):
+            return None
         if not _verify_password(password, _stored_password(row)):
             return None
         return _user_record(row)
     except sqlite3.OperationalError:
         return None
+    finally:
+        conn.close()
+
+
+def list_users() -> list[dict[str, Any]]:
+    """Return all user accounts in stable ID order, without password hashes."""
+    conn = get_connection()
+    try:
+        pk = _users_layout(conn)["pk"]
+        rows = conn.execute(f"SELECT * FROM users ORDER BY {pk}").fetchall()
+        return [user for row in rows if (user := _user_record(row)) is not None]
+    finally:
+        conn.close()
+
+
+def set_user_active(user_id: int, is_active: bool, *, actor: str | None = None) -> bool:
+    """Enable or disable a user account and record the administrative change."""
+    if not user_id:
+        raise ValueError("A valid user ID is required.")
+    conn = get_connection()
+    try:
+        pk = _users_layout(conn)["pk"]
+        row = conn.execute(
+            f"SELECT username FROM users WHERE {pk} = ?",
+            (int(user_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError("User account not found.")
+        active = bool(is_active)
+        conn.execute(
+            f"UPDATE users SET is_active = ? WHERE {pk} = ?",
+            (1 if active else 0, int(user_id)),
+        )
+        log_audit(
+            conn,
+            actor=actor,
+            action="enable_user" if active else "disable_user",
+            entity_type="user",
+            entity_id=user_id,
+            details={"username": row["username"], "is_active": active},
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _resident_user_row(row: sqlite3.Row | dict[str, Any] | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    data = dict(row)
+    user_id = data.get("user_id") if data.get("user_id") is not None else data.get("id")
+    email = (data.get("email") or data.get("username") or "").strip().lower()
+    display_name = (
+        data.get("display_name")
+        or data.get("full_name")
+        or email
+        or data.get("username")
+        or "Resident User"
+    )
+    profile_image = data.get("profile_image") or data.get("profile_picture") or ""
+    return {
+        "id": user_id,
+        "user_id": user_id,
+        "username": (data.get("username") or email or ""),
+        "email": email,
+        "role": _normalize_role(data.get("role")),
+        "display_name": str(display_name).strip() or "Resident User",
+        "full_name": str(data.get("full_name") or display_name or "").strip(),
+        "profile_image": profile_image,
+        "profile_picture": profile_image,
+        "created_at": data.get("created_at"),
+    }
+
+
+def get_resident_by_id(user_id: int) -> dict[str, Any] | None:
+    conn = get_connection()
+    try:
+        cols = _columns(conn, "users")
+        pk = "user_id" if "user_id" in cols else "id"
+        row = conn.execute(f"SELECT * FROM users WHERE {pk} = ?", (user_id,)).fetchone()
+        return _resident_user_row(row)
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
+
+
+def authenticate_resident(email: str, password: str) -> dict[str, Any] | None:
+    """Authenticate a resident account by email address."""
+    email = (email or "").strip()
+    if not email or not password:
+        return None
+    conn = get_connection()
+    try:
+        cols = _columns(conn, "users")
+        if "email" in cols:
+            row = conn.execute(
+                "SELECT * FROM users WHERE email = ? COLLATE NOCASE LIMIT 1",
+                (email,),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT * FROM users WHERE username = ? COLLATE NOCASE LIMIT 1",
+                    (email,),
+                ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT * FROM users WHERE username = ? COLLATE NOCASE LIMIT 1",
+                (email,),
+            ).fetchone()
+        if row is None:
+            return None
+        if _normalize_role(row["role"]) != "resident":
+            return None
+        if "is_active" in row.keys() and not bool(row["is_active"]):
+            return None
+        if not _verify_password(password, _stored_password(row)):
+            return None
+        return _resident_user_row(row)
+    finally:
+        conn.close()
+
+
+def register_resident(email: str, password: str, display_name: str = "") -> dict[str, Any]:
+    """Create a resident account and return the user profile."""
+    email = (email or "").strip()
+    display_name = (display_name or "").strip()
+    if not email or not password:
+        raise ValueError("Email and password are required.")
+    if "@" not in email:
+        raise ValueError("Enter a valid email address.")
+    conn = get_connection()
+    try:
+        cols = _columns(conn, "users")
+        pk = "user_id" if "user_id" in cols else "id"
+        if "email" not in cols:
+            _add_column_if_missing(conn, "users", "email TEXT")
+        if "display_name" not in cols:
+            _add_column_if_missing(conn, "users", "display_name TEXT")
+        if "profile_image" not in cols and "profile_picture" not in cols:
+            _add_column_if_missing(conn, "users", "profile_image TEXT")
+        cols = _columns(conn, "users")
+        existing = conn.execute(
+            "SELECT * FROM users WHERE email = ? COLLATE NOCASE OR username = ? COLLATE NOCASE LIMIT 1",
+            (email, email),
+        ).fetchone()
+        if existing:
+            raise ValueError("A resident account with this email already exists.")
+        username_value = email.lower()
+        _insert_user_row(
+            conn,
+            username=username_value,
+            password_hash=_hash_password(password),
+            role="resident",
+            full_name=display_name or email,
+            designation="",
+        )
+        profile_id = int(conn.execute("SELECT last_insert_rowid() ").fetchone()[0])
+        if "email" in cols or "email" in _columns(conn, "users"):
+            conn.execute(
+                f"UPDATE users SET email = ?, display_name = ?, full_name = ? WHERE {pk} = ?",
+                (email, display_name or email, display_name or email, profile_id),
+            )
+        elif "display_name" in _columns(conn, "users"):
+            conn.execute(
+                f"UPDATE users SET display_name = ?, full_name = ? WHERE {pk} = ?",
+                (display_name or email, display_name or email, profile_id),
+            )
+        conn.commit()
+        row = conn.execute(f"SELECT * FROM users WHERE {pk} = ? LIMIT 1", (profile_id,)).fetchone()
+        return _resident_user_row(row) or {"id": profile_id, "email": email, "display_name": display_name or email}
+    finally:
+        conn.close()
+
+
+def update_resident_profile(
+    user_id: int,
+    *,
+    display_name: str | None = None,
+    profile_image: str | None = None,
+) -> dict[str, Any] | None:
+    conn = get_connection()
+    try:
+        cols = _columns(conn, "users")
+        pk = "user_id" if "user_id" in cols else "id"
+        row = conn.execute(f"SELECT * FROM users WHERE {pk} = ?", (user_id,)).fetchone()
+        if row is None:
+            return None
+        user = _resident_user_row(row)
+        if user is None:
+            return None
+        new_name = (display_name or user.get("display_name") or user.get("email") or "Resident User").strip()
+        assignments: list[str] = []
+        values: list[Any] = []
+        if "display_name" in cols:
+            assignments.append("display_name = ?")
+            values.append(new_name)
+        if "full_name" in cols:
+            assignments.append("full_name = ?")
+            values.append(new_name)
+        if profile_image is not None:
+            if "profile_image" in cols:
+                assignments.append("profile_image = ?")
+                values.append(profile_image)
+            elif "profile_picture" in cols:
+                assignments.append("profile_picture = ?")
+                values.append(profile_image)
+        if not assignments:
+            return user
+        values.append(user_id)
+        conn.execute(f"UPDATE users SET {', '.join(assignments)} WHERE {pk} = ?", values)
+        conn.commit()
+        updated = conn.execute(f"SELECT * FROM users WHERE {pk} = ?", (user_id,)).fetchone()
+        return _resident_user_row(updated)
+    finally:
+        conn.close()
+
+
+def list_resident_complaints(user_id: int) -> list[dict[str, Any]]:
+    conn = get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM complaints WHERE resident_user_id = ? ORDER BY id DESC",
+            (user_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+    except sqlite3.OperationalError:
+        return []
+    finally:
+        conn.close()
+
+
+def get_resident_dashboard_stats(user_id: int) -> dict[str, int]:
+    conn = get_connection()
+    try:
+        cols = _columns(conn, "complaints")
+        if "resident_user_id" not in cols:
+            return {"active": 0, "resolved": 0, "total": 0}
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total,
+                SUM(CASE WHEN status = 'Resolved' THEN 1 ELSE 0 END) AS resolved,
+                SUM(CASE WHEN status != 'Resolved' THEN 1 ELSE 0 END) AS active
+            FROM complaints WHERE resident_user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+        if row is None:
+            return {"active": 0, "resolved": 0, "total": 0}
+        return {
+            "active": int(row["active"] or 0),
+            "resolved": int(row["resolved"] or 0),
+            "total": int(row["total"] or 0),
+        }
     finally:
         conn.close()
 

@@ -1,0 +1,19 @@
+NAGA CITY LOCAL GOVERNANCE KNOWLEDGE BASE — RA 7160 KATARUNGANG PAMBARANGAY
+
+[Law]: Republic Act No. 7160, Local Government Code of 1991, Chapter VII (Sections 399-422)
+
+- Scope: Mandatory barangay conciliation for neighborhood disputes, unpaid debts, boundary conflicts, slander, and other disputes not excluded by law, before a court case may be filed.
+- Standard Operating Procedure (SOP):
+  * Filing: Complainant files a Sumbong. The Barangay Secretary dockets the case and prepares KP Form No. 7.
+  * Summons: Punong Barangay issues KP Form No. 9 (Patawag) to the respondent within 3 to 5 working days (Sec. 410).
+  * Mediation: First hearing before the Punong Barangay / Lupon Chairman within 15 days from filing.
+  * Pangkat: If unresolved, constitute a 3-member Pangkat ng Tagapagkasundo.
+  * Certification: If conciliation fails, issue Certificate to File Action (KP Form 20).
+- Lead Agencies: Lupon Tagapamayapa, Office of the Punong Barangay, Barangay Secretary.
+- Statutory notes (public RA 7160 text, Chapter VII):
+  * Sec. 399–402: Lupon composition, appointments, and vacancy.
+  * Sec. 408–409: Subject matter; exclusions include where one party is the government or the offense is punishable by imprisonment exceeding one year or a fine over ₱5,000.
+  * Sec. 410: Procedure for filing, notice, and hearing windows used by KP Form No. 7 and KP Form No. 9.
+  * Sec. 411–413: Amicable settlement, pangkat proceedings, and arbitration.
+  * Sec. 417: Execution of settlement; Sec. 418–422: repudiation and certificate to file action.
+- Precedent Reference: "Barangay Settlement Record Case #2024-KP-055 (Amicable Settlement on Boundary Dispute)"

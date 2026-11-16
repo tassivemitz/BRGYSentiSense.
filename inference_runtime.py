@@ -1,0 +1,611 @@
+"""Production inference loaders for TF-IDF baselines and local transformers.
+
+TF-IDF sector / sentiment / priority / language pickles load at import.
+When local mBERT and XLM-RoBERTa checkpoints exist, a background thread
+loads both multitask heads. Live routing averages their class probabilities
+(ensemble). Each model's raw vote is kept for comparison. TF-IDF remains the
+fallback if transformers are disabled or still loading.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+
+try:
+    import joblib
+except ImportError:
+    joblib = None
+
+BASE_DIR = Path(__file__).resolve().parent
+MODELS_DIR = BASE_DIR / "models"
+
+sector_model = None
+priority_model = None
+sentiment_model = None
+language_model = None
+transformer_sector_model = None
+transformer_multitask = None
+transformer_name = None
+transformer_bank: dict = {}
+tfidf_sector_model = None
+tfidf_sentiment_model = None
+tfidf_priority_model = None
+_lock = threading.Lock()
+
+
+def _load_joblib(candidates: list[str]):
+    if joblib is None:
+        return None
+    for name in candidates:
+        path = MODELS_DIR / name
+        if not path.exists():
+            continue
+        try:
+            model = joblib.load(path)
+            model.predict(["test"])
+            print(f"[OK] Loaded {name}", flush=True)
+            return model
+        except Exception as exc:
+            print(f"[WARN] Could not load {name}: {exc}", flush=True)
+    return None
+
+
+def load_edge_models() -> None:
+    global sector_model, priority_model, sentiment_model, language_model
+    global tfidf_sector_model, tfidf_sentiment_model, tfidf_priority_model
+    tfidf_sector_model = _load_joblib(["sector_classifier.pkl", "sector_clf.pkl"])
+    tfidf_priority_model = _load_joblib(["priority_classifier.pkl", "priority_clf.pkl"])
+    tfidf_sentiment_model = _load_joblib(["sentiment_clf.pkl", "sentiment_classifier.pkl"])
+    language_model = _load_joblib(["language_classifier.pkl", "lang_clf.pkl"])
+    if sector_model is None:
+        sector_model = tfidf_sector_model
+    if priority_model is None:
+        priority_model = tfidf_priority_model
+    if sentiment_model is None:
+        sentiment_model = tfidf_sentiment_model
+
+
+def _transformer_flag() -> str:
+    return os.environ.get("BRGY_LOAD_TRANSFORMER", "auto").strip().lower()
+
+
+def should_load_transformer() -> bool:
+    flag = _transformer_flag()
+    if flag in ("0", "false", "no", "off"):
+        return False
+    if flag in ("1", "true", "yes", "on", "auto", ""):
+        return True
+    return False
+
+
+def _requested_transformer_names() -> list[str]:
+    preferred = os.environ.get("BRGY_TRANSFORMER_MODEL", "all").strip()
+    if preferred.lower() in ("all", "auto", "both", ""):
+        return ["XLM-RoBERTa", "mBERT"]
+    return [preferred]
+
+
+def _find_transformer_dirs() -> list[Path]:
+    names = _requested_transformer_names()
+    roots = [BASE_DIR / "hpc_transformer_models", BASE_DIR.parent / "hpc_transformer_models", MODELS_DIR]
+    found: list[Path] = []
+    seen_names: set[str] = set()
+    for name in names:
+        if name in seen_names:
+            continue
+        for root in roots:
+            path = root / name
+            has_seq = (path / "config.json").is_file() and (
+                (path / "model.safetensors").is_file() or (path / "pytorch_model.bin").is_file()
+            )
+            has_multi = (path / "multitask_model.pt").is_file() and (path / "tokenizer.json").is_file()
+            if has_seq or has_multi:
+                found.append(path)
+                seen_names.add(name)
+                break
+    return found
+
+
+def _find_transformer_dir() -> Path | None:
+    dirs = _find_transformer_dirs()
+    return dirs[0] if dirs else None
+
+
+class TransformerTextClassifier:
+    def __init__(self, model, tokenizer, torch_module, device, label_name: str):
+        self.model = model
+        self.tokenizer = tokenizer
+        self.torch = torch_module
+        self.device = device
+        self.label_name = label_name
+
+    def _probabilities(self, texts):
+        inputs = self.tokenizer(
+            list(texts),
+            truncation=True,
+            padding=True,
+            max_length=128,
+            return_tensors="pt",
+        ).to(self.device)
+        with self.torch.inference_mode():
+            logits = self.model(**inputs).logits
+            return self.torch.softmax(logits, dim=-1).cpu().numpy()
+
+    def predict_proba(self, texts):
+        return self._probabilities(texts)
+
+    def predict(self, texts):
+        probabilities = self._probabilities(texts)
+        id2label = self.model.config.id2label
+        return [
+            id2label.get(int(class_id), id2label.get(str(int(class_id)), str(class_id)))
+            for class_id in probabilities.argmax(axis=-1)
+        ]
+
+
+class MultiTaskTransformerClassifier:
+    """Shared encoder with separate sector / sentiment / priority heads."""
+
+    def __init__(self, encoder, tokenizer, heads, maps, torch_module, device, label_name: str):
+        self.encoder = encoder
+        self.tokenizer = tokenizer
+        self.heads = heads
+        self.maps = maps
+        self.torch = torch_module
+        self.device = device
+        self.label_name = label_name
+        self.id2label = {
+            task: {idx: name for name, idx in mapping.items()}
+            for task, mapping in maps.items()
+        }
+
+    def _pooled(self, texts):
+        inputs = self.tokenizer(
+            list(texts),
+            truncation=True,
+            padding=True,
+            max_length=128,
+            return_tensors="pt",
+        ).to(self.device)
+        with self.torch.inference_mode():
+            outputs = self.encoder(**inputs)
+            if getattr(outputs, "pooler_output", None) is not None:
+                return outputs.pooler_output
+            return outputs.last_hidden_state[:, 0]
+
+    def predict_proba_task(self, texts, task: str):
+        pooled = self._pooled(texts)
+        with self.torch.inference_mode():
+            logits = self.heads[task](pooled)
+            return self.torch.softmax(logits, dim=-1).cpu().numpy()
+
+    def predict_task(self, texts, task: str):
+        probs = self.predict_proba_task(texts, task)
+        labels = self.id2label[task]
+        return [labels[int(idx)] for idx in probs.argmax(axis=-1)]
+
+    def predict_one(self, text: str) -> dict:
+        texts = [text]
+        pooled = self._pooled(texts)
+        result = {}
+        with self.torch.inference_mode():
+            for task, head in self.heads.items():
+                probs = self.torch.softmax(head(pooled), dim=-1).cpu().numpy()[0]
+                idx = int(probs.argmax())
+                result[task] = self.id2label[task][idx]
+                result[f"{task}_prob"] = float(probs[idx])
+        return result
+
+    def predict(self, texts):
+        return self.predict_task(texts, "sector")
+
+    def predict_proba(self, texts):
+        return self.predict_proba_task(texts, "sector")
+
+
+class _HeadAdapter:
+    """Expose one multitask head as a sklearn-like classifier."""
+
+    def __init__(self, multitask: MultiTaskTransformerClassifier, task: str):
+        self.multitask = multitask
+        self.task = task
+
+    def predict(self, texts):
+        return self.multitask.predict_task(texts, self.task)
+
+    def predict_proba(self, texts):
+        return self.multitask.predict_proba_task(texts, self.task)
+
+
+class EnsembleHeadAdapter:
+    """Average class probabilities from mBERT and XLM-RoBERTa (and any other members)."""
+
+    def __init__(self, members: list[tuple[str, object]], task: str):
+        self.members = members
+        self.task = task
+        self._labels: list[str] = []
+
+    def _member_proba(self, clf, texts):
+        if hasattr(clf, "predict_proba_task") and hasattr(clf, "id2label"):
+            heads = getattr(clf, "heads", {self.task: True})
+            if self.task not in heads:
+                return None, None
+            index = clf.id2label[self.task]
+            labels = [index[i] for i in range(len(index))]
+            return labels, clf.predict_proba_task(texts, self.task)
+        if isinstance(clf, TransformerTextClassifier) and self.task == "sector":
+            id2label = clf.model.config.id2label
+            n_labels = int(getattr(clf.model.config, "num_labels", len(id2label)))
+            labels = [
+                str(id2label.get(i, id2label.get(str(i), str(i))))
+                for i in range(n_labels)
+            ]
+            return labels, clf.predict_proba(texts)
+        if hasattr(clf, "predict_proba") and self.task == "sector":
+            probs = clf.predict_proba(texts)
+            labels = [str(i) for i in range(len(probs[0]))]
+            return labels, probs
+        return None, None
+
+    def predict_proba(self, texts):
+        texts = list(texts)
+        totals: list[dict[str, float]] = [dict() for _ in texts]
+        votes = [0] * len(texts)
+        ordered: list[str] = []
+        for _name, clf in self.members:
+            labels, probs = self._member_proba(clf, texts)
+            if labels is None or probs is None:
+                continue
+            for lab in labels:
+                if lab not in ordered:
+                    ordered.append(lab)
+            for row_i, row in enumerate(probs):
+                votes[row_i] += 1
+                for lab, value in zip(labels, row):
+                    totals[row_i][lab] = totals[row_i].get(lab, 0.0) + float(value)
+        if not ordered:
+            self._labels = []
+            return [[] for _ in texts]
+        self._labels = ordered
+        matrix = []
+        for row_i, acc in enumerate(totals):
+            denom = float(max(votes[row_i], 1))
+            matrix.append([acc.get(lab, 0.0) / denom for lab in ordered])
+        return matrix
+
+    def predict(self, texts):
+        probabilities = self.predict_proba(texts)
+        if not self._labels:
+            return ["Others / General" for _ in texts]
+        labels = []
+        for row in probabilities:
+            if not row:
+                labels.append("Others / General")
+                continue
+            best = max(range(len(row)), key=lambda idx: row[idx])
+            labels.append(self._labels[best])
+        return labels
+
+
+def _load_label_maps(model_dir: Path) -> dict:
+    maps_path = model_dir / "task_label_maps.json"
+    if maps_path.is_file():
+        return json.loads(maps_path.read_text(encoding="utf-8"))
+    return {
+        "sector": {
+            "Health & Sanitation": 0,
+            "Others / General": 1,
+            "Peace & Order": 2,
+            "Public Infrastructure": 3,
+            "Public Safety": 4,
+        },
+        "sentiment": {"Negative": 0, "Neutral": 1, "Positive": 2},
+        "priority": {"High": 0, "Low": 1, "Medium": 2, "Urgent": 3},
+    }
+
+
+def _load_multitask(model_dir: Path, torch, device):
+    weights_path = model_dir / "multitask_model.pt"
+    if not weights_path.is_file():
+        return None
+    from torch import nn
+    from transformers import AutoConfig, AutoModel, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    config = AutoConfig.from_pretrained(model_dir, local_files_only=True)
+    encoder = AutoModel.from_config(config).to(device)
+    state = torch.load(weights_path, map_location=device, weights_only=False)
+    encoder_state = {
+        key[len("encoder.") :]: value
+        for key, value in state.items()
+        if key.startswith("encoder.")
+    }
+    missing, unexpected = encoder.load_state_dict(encoder_state, strict=False)
+    if missing:
+        print(f"[WARN] Encoder missing keys: {len(missing)}", flush=True)
+    if unexpected:
+        print(f"[WARN] Encoder unexpected keys: {len(unexpected)}", flush=True)
+
+    maps = _load_label_maps(model_dir)
+    hidden = int(config.hidden_size)
+    heads = nn.ModuleDict()
+    for task, mapping in maps.items():
+        key = f"head_{task}"
+        layer = nn.Linear(hidden, len(mapping))
+        weight = state.get(f"{key}.weight")
+        bias = state.get(f"{key}.bias")
+        if weight is None:
+            continue
+        layer.weight.data.copy_(weight)
+        if bias is not None:
+            layer.bias.data.copy_(bias)
+        heads[task] = layer.to(device)
+        heads[task].eval()
+    encoder.eval()
+    return MultiTaskTransformerClassifier(
+        encoder, tokenizer, heads, maps, torch, device, model_dir.name
+    )
+
+
+def _import_transformers_symbol(name: str):
+    """Import a transformers class after the package has finished initializing.
+
+    Hugging Face v5 binds Auto* classes through a lazy module at the end of
+    ``transformers/__init__.py``. A parallel ``from transformers import Auto*``
+    during that init (this preload thread vs LlamaIndex embeddings) raises
+    ``ImportError: cannot import name ...``.
+    """
+    import time
+    import transformers
+
+    last_error = None
+    for _ in range(8):
+        symbol = getattr(transformers, name, None)
+        if symbol is not None:
+            return symbol
+        try:
+            from transformers.models.auto import modeling_auto
+
+            symbol = getattr(modeling_auto, name, None)
+            if symbol is not None:
+                return symbol
+        except Exception as exc:
+            last_error = exc
+        time.sleep(0.05)
+    raise ImportError(
+        f"cannot import name {name!r} from transformers {getattr(transformers, '__version__', '?')}"
+    ) from last_error
+
+
+def _load_sequence_classifier(model_dir: Path, torch, device):
+    if not (model_dir / "config.json").is_file():
+        return None
+    AutoTokenizer = _import_transformers_symbol("AutoTokenizer")
+    AutoModelForSequenceClassification = _import_transformers_symbol(
+        "AutoModelForSequenceClassification"
+    )
+    tokenizer = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        model_dir, local_files_only=True
+    ).to(device)
+    model.eval()
+    return TransformerTextClassifier(model, tokenizer, torch, device, model_dir.name)
+
+
+def _install_live_classifiers(loaded: list[tuple[str, object]]) -> None:
+    global sector_model, sentiment_model, priority_model
+    global transformer_sector_model, transformer_multitask, transformer_name, transformer_bank
+    if not loaded:
+        return
+    names = [name for name, _ in loaded]
+    first_multi = next((clf for _name, clf in loaded if isinstance(clf, MultiTaskTransformerClassifier)), None)
+    if len(loaded) == 1:
+        name, clf = loaded[0]
+        display = f"{name} multitask" if isinstance(clf, MultiTaskTransformerClassifier) else name
+        if isinstance(clf, MultiTaskTransformerClassifier):
+            live_sector = _HeadAdapter(clf, "sector")
+            live_sent = _HeadAdapter(clf, "sentiment") if "sentiment" in clf.heads else sentiment_model
+            live_prio = _HeadAdapter(clf, "priority") if "priority" in clf.heads else priority_model
+        else:
+            live_sector = clf
+            live_sent = sentiment_model
+            live_prio = priority_model
+    else:
+        display = " + ".join(names) + " ensemble"
+        live_sector = EnsembleHeadAdapter(loaded, "sector")
+        live_sent = EnsembleHeadAdapter(loaded, "sentiment")
+        live_prio = EnsembleHeadAdapter(loaded, "priority")
+    with _lock:
+        transformer_bank = {name: clf for name, clf in loaded}
+        transformer_name = display
+        transformer_multitask = first_multi
+        transformer_sector_model = live_sector
+        sector_model = live_sector
+        sentiment_model = live_sent
+        priority_model = live_prio
+
+
+def load_transformer_models() -> None:
+    if not should_load_transformer():
+        print("[INFO] Transformer load skipped (BRGY_LOAD_TRANSFORMER disabled)", flush=True)
+        return
+    model_dirs = _find_transformer_dirs()
+    if not model_dirs:
+        print("[INFO] No local mBERT/XLM-R checkpoint with weights found", flush=True)
+        return
+    try:
+        import torch
+    except Exception as exc:
+        print(f"[WARN] Could not load local transformer model: {exc}", flush=True)
+        return
+
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    loaded: list[tuple[str, object]] = []
+    for model_dir in model_dirs:
+        try:
+            loaded_multi = None
+            try:
+                loaded_multi = _load_multitask(model_dir, torch, device)
+            except Exception as exc:
+                print(f"[WARN] Multitask transformer load failed ({model_dir.name}): {exc}", flush=True)
+            if loaded_multi is not None:
+                loaded.append((model_dir.name, loaded_multi))
+                print(f"[OK] Loaded multitask transformer from {model_dir} on {device}", flush=True)
+                continue
+            seq_model = _load_sequence_classifier(model_dir, torch, device)
+            if seq_model is not None:
+                loaded.append((model_dir.name, seq_model))
+                print(f"[OK] Loaded transformer sector model from {model_dir} on {device}", flush=True)
+        except Exception as exc:
+            print(f"[WARN] Could not load local transformer model ({model_dir.name}): {exc}", flush=True)
+
+    if not loaded:
+        print("[WARN] No transformer checkpoint could be loaded", flush=True)
+        return
+    _install_live_classifiers(loaded)
+    if len(loaded) > 1:
+        print(
+            f"[OK] Live classifier is probability ensemble of {', '.join(name for name, _ in loaded)}",
+            flush=True,
+        )
+
+
+def raw_model_votes(text: str) -> list[dict]:
+    """Raw mBERT / XLM-R / TF-IDF votes for the same complaint (no hybrid rules)."""
+    votes: list[dict] = []
+    with _lock:
+        bank = list(transformer_bank.items())
+        tf_sector = tfidf_sector_model
+        tf_sent = tfidf_sentiment_model
+        tf_prio = tfidf_priority_model
+
+    def _pack(model_name: str, sector=None, sentiment=None, priority=None, sector_p=None, sent_p=None, prio_p=None):
+        rec = {
+            "model": model_name,
+            "model_name": model_name,
+            "sector": sector,
+            "sentiment": sentiment,
+            "priority": priority,
+        }
+        if sector_p is not None:
+            rec["sector_conf"] = float(sector_p)
+        if sent_p is not None:
+            rec["sentiment_conf"] = float(sent_p)
+            rec["score"] = float(sent_p) * (-1.0 if sentiment == "Negative" else (0.8 if sentiment == "Positive" else 0.0))
+        if prio_p is not None:
+            rec["priority_conf"] = float(prio_p)
+        return rec
+
+    for name, clf in bank:
+        try:
+            if isinstance(clf, MultiTaskTransformerClassifier):
+                one = clf.predict_one(text)
+                votes.append(
+                    _pack(
+                        f"{name} multitask",
+                        sector=one.get("sector"),
+                        sentiment=one.get("sentiment"),
+                        priority=one.get("priority"),
+                        sector_p=one.get("sector_prob"),
+                        sent_p=one.get("sentiment_prob"),
+                        prio_p=one.get("priority_prob"),
+                    )
+                )
+                continue
+            sector = str(clf.predict([text])[0])
+            sector_p = None
+            if hasattr(clf, "predict_proba"):
+                sector_p = float(max(clf.predict_proba([text])[0]))
+            votes.append(_pack(name, sector=sector, sector_p=sector_p))
+        except Exception as exc:
+            print(f"[WARN] Raw vote failed for {name}: {exc}", flush=True)
+
+    if tf_sector is not None or tf_sent is not None or tf_prio is not None:
+        try:
+            sector = str(tf_sector.predict([text])[0]) if tf_sector is not None else None
+            sentiment = str(tf_sent.predict([text])[0]) if tf_sent is not None else None
+            priority = str(tf_prio.predict([text])[0]) if tf_prio is not None else None
+            sector_p = float(max(tf_sector.predict_proba([text])[0])) if tf_sector is not None and hasattr(tf_sector, "predict_proba") else None
+            sent_p = float(max(tf_sent.predict_proba([text])[0])) if tf_sent is not None and hasattr(tf_sent, "predict_proba") else None
+            prio_p = float(max(tf_prio.predict_proba([text])[0])) if tf_prio is not None and hasattr(tf_prio, "predict_proba") else None
+            votes.append(
+                _pack(
+                    "TF-IDF + Logistic Regression",
+                    sector=sector,
+                    sentiment=sentiment,
+                    priority=priority,
+                    sector_p=sector_p,
+                    sent_p=sent_p,
+                    prio_p=prio_p,
+                )
+            )
+        except Exception as exc:
+            print(f"[WARN] Raw TF-IDF vote failed: {exc}", flush=True)
+    return votes
+
+
+def start_transformer_preload() -> None:
+    if not should_load_transformer():
+        print("[INFO] Transformer load skipped (BRGY_LOAD_TRANSFORMER disabled)", flush=True)
+        return
+    try:
+        import transformers  # complete lazy-module init on this thread first
+        import torch  # noqa: F401
+    except Exception as exc:
+        print(f"[WARN] Transformer backends unavailable: {exc}", flush=True)
+        return
+    thread = threading.Thread(target=load_transformer_models, daemon=True, name="load-transformers")
+    thread.start()
+
+
+def runtime_status() -> dict:
+    with _lock:
+        multi = transformer_multitask is not None
+        name = transformer_name
+        bank_names = list(transformer_bank.keys())
+        sector_is_tf = transformer_sector_model is None or sector_model is tfidf_sector_model
+    return {
+        "transformer_name": name,
+        "transformer_loaded": name is not None,
+        "transformer_models": bank_names,
+        "multitask": multi,
+        "tfidf_sector": tfidf_sector_model is not None,
+        "tfidf_sentiment": tfidf_sentiment_model is not None,
+        "tfidf_priority": tfidf_priority_model is not None,
+        "language": language_model is not None,
+        "sector_is_tfidf": sector_is_tf,
+    }
+
+
+def _live_is_transformer(model) -> bool:
+    return isinstance(model, (_HeadAdapter, EnsembleHeadAdapter, TransformerTextClassifier, MultiTaskTransformerClassifier))
+
+
+def active_model_label(used_ml_sector: bool, used_ml_priority: bool, used_ml_sentiment: bool) -> str:
+    parts = []
+    name = transformer_name or "Transformer"
+    if used_ml_sector:
+        if _live_is_transformer(sector_model):
+            parts.append(f"{name} Sector")
+        else:
+            parts.append("TF-IDF Sector")
+    if used_ml_priority:
+        if _live_is_transformer(priority_model):
+            parts.append(f"{name} Priority")
+        else:
+            parts.append("TF-IDF Priority")
+    if used_ml_sentiment:
+        if _live_is_transformer(sentiment_model):
+            parts.append(f"{name} Sentiment")
+        else:
+            parts.append("TF-IDF Sentiment")
+    if parts:
+        return " + ".join(parts)
+    return "Hybrid linguistic rules"
+
+
+load_edge_models()
+start_transformer_preload()
