@@ -232,18 +232,21 @@ HEALTH_SANITATION_KEYWORDS = tuple(
 
 
 def _has_term(text_lower: str, terms: tuple[str, ...]) -> bool:
-    """Word-boundary safe membership test against a vocabulary tuple."""
+    """Word-boundary & Philippine verb-affix safe membership test against a vocabulary tuple."""
     for term in terms:
-        if re.search(r"\b" + re.escape(term) + r"\b", text_lower):
+        pattern = r"\b(?:(?:nag|mag|nagka|pinag)[a-z]{0,4})?" + re.escape(term) + r"\b"
+        if re.search(pattern, text_lower):
             return True
     return False
 
 
 def _matched_terms(text_lower: str, terms: tuple[str, ...]) -> list[str]:
-    return [
-        term for term in terms
-        if re.search(r"\b" + re.escape(term) + r"\b", text_lower)
-    ]
+    matched = []
+    for term in terms:
+        pattern = r"\b(?:(?:nag|mag|nagka|pinag)[a-z]{0,4})?" + re.escape(term) + r"\b"
+        if re.search(pattern, text_lower):
+            matched.append(term)
+    return matched
 
 
 def build_signals(raw_text: str) -> dict:

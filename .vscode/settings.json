@@ -1,10 +1,17 @@
-{
-  "python.defaultInterpreterPath": "/home/lawrenceatienza/miniconda3/bin/python",
+ {
+  "python.defaultInterpreterPath": "/home/lawrenceatienza/miniconda3/envs/atienza_env/bin/python",
   "python.analysis.typeCheckingMode": "off",
   "python.analysis.diagnosticSeverityOverrides": {
     "reportMissingImports": "none",
-    "reportMissingModuleSource": "none"
+    "reportMissingModuleSource": "none",
+    "reportUndefinedVariable": "none"
   },
+  "pyrefly.analysis.typeCheckingMode": "off",
+  "pyrefly.analysis.diagnosticSeverityOverrides": {
+    "missing-import": "none",
+    "unknown-name": "none"
+  },
+  "pyrefly.displayDiagnostics": false,
   "python.pyrefly.typeCheckingMode": "off",
   "python.pyrefly.disableTypeErrors": true,
   "python.pyrefly.disableLanguageServices": true,

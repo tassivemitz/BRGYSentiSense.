@@ -415,9 +415,17 @@ def _install_live_classifiers(loaded: list[tuple[str, object]]) -> None:
             live_prio = priority_model
     else:
         display = " + ".join(names) + " ensemble"
+        has_sent = any(
+            (isinstance(clf, MultiTaskTransformerClassifier) and "sentiment" in getattr(clf, "heads", {}))
+            for _, clf in loaded
+        )
+        has_prio = any(
+            (isinstance(clf, MultiTaskTransformerClassifier) and "priority" in getattr(clf, "heads", {}))
+            for _, clf in loaded
+        )
         live_sector = EnsembleHeadAdapter(loaded, "sector")
-        live_sent = EnsembleHeadAdapter(loaded, "sentiment")
-        live_prio = EnsembleHeadAdapter(loaded, "priority")
+        live_sent = EnsembleHeadAdapter(loaded, "sentiment") if has_sent else sentiment_model
+        live_prio = EnsembleHeadAdapter(loaded, "priority") if has_prio else priority_model
     with _lock:
         transformer_bank = {name: clf for name, clf in loaded}
         transformer_name = display
@@ -446,6 +454,24 @@ def load_transformer_models() -> None:
     loaded: list[tuple[str, object]] = []
     for model_dir in model_dirs:
         try:
+            weights_pt = model_dir / "multitask_model.pt"
+            seq_st = model_dir / "model.safetensors"
+            seq_bin = model_dir / "pytorch_model.bin"
+            seq_file = seq_st if seq_st.is_file() else (seq_bin if seq_bin.is_file() else None)
+
+            # Prefer sequence classifier if it was retrained more recently than multitask_model.pt
+            prefer_seq = False
+            if seq_file is not None and weights_pt.is_file():
+                if seq_file.stat().st_mtime > weights_pt.stat().st_mtime:
+                    prefer_seq = True
+
+            if prefer_seq:
+                seq_model = _load_sequence_classifier(model_dir, torch, device)
+                if seq_model is not None:
+                    loaded.append((model_dir.name, seq_model))
+                    print(f"[OK] Loaded freshly retrained transformer sector model from {model_dir} on {device}", flush=True)
+                    continue
+
             loaded_multi = None
             try:
                 loaded_multi = _load_multitask(model_dir, torch, device)

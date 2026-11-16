@@ -19,7 +19,7 @@ EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 # streetlight...") and left sector tracing with no infrastructure tokens.
 ADDRESS_RE = re.compile(
     r"\b(?:(?:purok|sitio|zone)\s+\d{1,3}"
-    r"|(?:brgy\.?|barangay)\s+[A-Za-z0-9.\-]{2,30}"
+    r"|(?:brgy\.?|barangay)\s+(?!(?:patrol|tanod|bpat|police|pulis|desk|kapitan|captain|kagawad|official|councilor|hall)\b)[A-Za-z0-9.\-]{2,30}"
     r"|(?:\d{1,5}\s+)?(?:st\.|ave\.|rd\.)\s+[A-Za-z0-9.\-]{2,30})\b",
     re.IGNORECASE,
 )
@@ -65,7 +65,7 @@ def anonymize_text(text: str) -> dict:
             results = analyzer.analyze(
                 text=original,
                 language="en",
-                entities=["PHONE_NUMBER", "EMAIL_ADDRESS", "PERSON", "LOCATION"],
+                entities=["PHONE_NUMBER", "EMAIL_ADDRESS"],
             )
             if results:
                 anonymized = anonymizer.anonymize(text=original, analyzer_results=results)

@@ -203,16 +203,16 @@ SECTOR_KEYWORDS["Public Safety"] = list(dict.fromkeys(
 
 def normalize_sector(sec: str | None) -> str:
     """Normalizes any legacy or variant sector tag to the 5 official manuscript sectors."""
-    s = (sec or "").strip()
-    if s in ("Health", "Health & Sanitation"):
+    s = (sec or "").strip().lower().replace("_", " ")
+    if "health" in s or "sanitation" in s:
         return "Health & Sanitation"
-    if s in ("Infrastructure", "Public Infrastructure"):
+    if "infra" in s:
         return "Public Infrastructure"
-    if s in ("Safety", "Public Safety"):
+    if "safety" in s:
         return "Public Safety"
-    if s in ("Dispute", "Peace & Order", "Peace and Order"):
+    if "peace" in s or "order" in s or "dispute" in s or "lupon" in s:
         return "Peace & Order"
-    if s in ("General", "Others / General", "Others/General", "General / Others"):
+    if "general" in s or "other" in s or "admin" in s:
         return "Others / General"
     return "Others / General"
 
@@ -500,15 +500,17 @@ def make_inquiry_reply_column(
 
 
 def classify_complaint(raw_text: str) -> dict:
-    scrub = anonymize_text(raw_text)
-    raw_text = scrub["text"]
-    text = raw_text.lower()
+    original_input = raw_text or ""
+    scrub = anonymize_text(original_input)
+    # Perform model inference and linguistic triage on the actual input text
+    # so critical grievance vocabulary (e.g. 'nagsusuntukan', 'live wire') is never destroyed
+    text = original_input.lower()
     used_ml_sector = False
     used_ml_sentiment = False
     confidence_val = 50
 
     # 1. Language Detection
-    language = detect_language(raw_text)
+    language = detect_language(original_input)
 
     # 2. Sector Classification with Hybrid Validation & Safety-First Guardrails
     sector = None
@@ -516,21 +518,21 @@ def classify_complaint(raw_text: str) -> dict:
     live_sector_model = ir.sector_model
     if live_sector_model is not None:
         try:
-            raw_sec_pred = str(live_sector_model.predict([raw_text])[0])
+            raw_sec_pred = str(live_sector_model.predict([original_input])[0])
             sector = normalize_sector(raw_sec_pred)
             if hasattr(live_sector_model, "predict_proba"):
-                probs = live_sector_model.predict_proba([raw_text])[0]
+                probs = live_sector_model.predict_proba([original_input])[0]
                 ml_sec_prob = float(max(probs))
             used_ml_sector = True
         except Exception:
             sector = None
 
-    # Calculate keyword scores with strict regex word boundaries (\b)
+    # Calculate keyword scores with word boundaries & common verb affixes
     sector_scores = {}
     for s, kws in SECTOR_KEYWORDS.items():
         score = 0
         for k in kws:
-            pattern = r'\b' + re.escape(k) + r'\b'
+            pattern = r"\b(?:(?:nag|mag|nagka|pinag)[a-z]{0,4})?" + re.escape(k) + r"\b"
             if re.search(pattern, text):
                 score += 2 if " " in k else 1
         sector_scores[s] = score
@@ -538,21 +540,25 @@ def classify_complaint(raw_text: str) -> dict:
     best_kw_sec = max(sector_scores, key=sector_scores.get) if max(sector_scores.values()) > 0 else None
 
     # SAFETY-FIRST DOMAIN GUARDRAILS:
-    signals = build_signals(raw_text)
+    signals = build_signals(original_input)
     has_weapons = signals["has_weapon_hazard"]
     has_health_hazard = bool(re.search(
         r'\b(dengue|lamok|fogging|misting|larvicidal|rabies|kagat|gadan|'
         r'patay|bangkay|hiringgilya|septic|udo|udu|mabataon|mabata|parong)\b',
         text,
     ))
+    has_fistfight_violence = bool(re.search(
+        r'(suntuk|suntok|rambul|away|alitan|bugbug|bugbog|patrol|bpat|tanod)',
+        text,
+    ))
     has_videoke_dispute = signals["has_noise_disturbance"] or bool(re.search(
         r'\b(alitan|lupon|patawag|kp form|utang)\b',
         text,
-    ))
+    )) or has_fistfight_violence
     has_road_safety = bool(signals.get("has_road_safety"))
     # Damage/utility only. "sa kalsada" is a location, not a road-repair ticket.
     has_infra = bool(signals.get("has_strong_infra")) and not has_road_safety
-    is_civic_inquiry = is_administrative_inquiry(raw_text) and not (
+    is_civic_inquiry = is_administrative_inquiry(original_input) and not (
         has_weapons or has_health_hazard or has_videoke_dispute or has_infra or has_road_safety
     )
 
@@ -581,16 +587,16 @@ def classify_complaint(raw_text: str) -> dict:
     sentiment_prob = None
     if ir.sentiment_model is not None:
         try:
-            sentiment = str(ir.sentiment_model.predict([raw_text])[0])
+            sentiment = str(ir.sentiment_model.predict([original_input])[0])
             if hasattr(ir.sentiment_model, "predict_proba"):
-                sentiment_prob = float(max(ir.sentiment_model.predict_proba([raw_text])[0]))
+                sentiment_prob = float(max(ir.sentiment_model.predict_proba([original_input])[0]))
                 confidence_val = int(sentiment_prob * 100)
             used_ml_sentiment = True
         except Exception:
             sentiment = None
 
     # Domain sentiment calibration: grievances reporting hazards, noise, pests, disputes or damage are Negative
-    inherent_negative = has_weapons or has_health_hazard or (
+    inherent_negative = has_weapons or has_health_hazard or has_fistfight_violence or (
         bool(signals.get("has_fixture_infra")) and bool(signals.get("has_dark_hazard"))
     ) or bool(re.search(
         r'\b(sira|raot|pundido|ingay|ribok|away|rambulan|utang|barado|'
@@ -622,12 +628,12 @@ def classify_complaint(raw_text: str) -> dict:
     priority = None
     if ir.priority_model is not None:
         try:
-            priority = str(ir.priority_model.predict([raw_text])[0])
+            priority = str(ir.priority_model.predict([original_input])[0])
             used_ml_priority = True
         except Exception:
             priority = None
 
-    if has_weapons or bool(re.search(r'\b(sunog|apoy|live wire|saksak|baril|sundang|suntokan|suntukan|rambulan|inatake|emergency)\b', text)):
+    if has_weapons or bool(re.search(r'(sunog|apoy|live wire|saksak|baril|sundang|suntuk|suntok|rambul|inatake|emergency)', text)):
         priority = "Urgent"
     elif has_health_hazard or bool(re.search(r'\b(dengue|rabies|kagat ng aso|ospital|bangkay|gadan)\b', text)):
         priority = "Urgent" if any(w in text for w in ["outbreak", "ospital", "dami", "darakula", "dakol"]) else "High"
@@ -639,7 +645,7 @@ def classify_complaint(raw_text: str) -> dict:
         else:
             priority = "Low"
 
-    calibration = calibrate_triage(raw_text, sector, sentiment, priority)
+    calibration = calibrate_triage(original_input, sector, sentiment, priority)
     # Single 5-sector authority: Safety, Peace, Health, Infrastructure, Others/Admin.
     sector = normalize_sector(calibration["sector"])
     if calibration["sentiment"] != sentiment:
@@ -682,7 +688,7 @@ def classify_complaint(raw_text: str) -> dict:
 
     votes = []
     try:
-        votes = ir.raw_model_votes(raw_text)
+        votes = ir.raw_model_votes(original_input)
     except Exception:
         votes = []
 
