@@ -56,7 +56,15 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 import threading
 import flet as ft
-from rag_service import generate_action_plan, set_query_engine
+from rag_service import (
+    canonical_reply_language,
+    complaint_language,
+    generate_action_plan,
+    set_query_engine,
+    _health_incident,
+    _action_topic,
+    _ACTION_TOPICS,
+)
 from triage_domain import (
     HEALTH_SANITATION_KEYWORDS,
     NOISE_PEACE_TERMS,
@@ -71,6 +79,31 @@ from triage_domain import (
 )
 from pii_anonymizer import anonymize_text, engine_status as pii_engine_status
 import database
+
+
+def fold_shared_terms(text: str) -> str:
+    """Same preprocessor stored inside sector_classifier.pkl.
+
+    The notebook pickled this function as __main__.fold_shared_terms, so it
+    has to exist here before the sector model is loaded.
+    """
+    folds = (
+        (r"\b(?:linderos|lindero|boundary|landmark|muhon)\b", " mohon "),
+        (r"\b(?:pigisog|inisog|inusog|ginalaw)\b", " inusog "),
+        (r"\b(?:konkretong|konkreto)\b", " concrete "),
+        (r"\b(?:kudal|bakod)\b", " bakod "),
+        (r"\b(?:gagabaon|bubungalon|raoton|sisirain|siraon)\b", " raoton "),
+        (r"\b(?:paghadit|pangamba|kahaditan)\b", " pangamba "),
+        (r"\b(?:pinasok|naglaog|pumasok)\b", " naglaog "),
+        (r"\b(?:bahay|harong)\b", " harong "),
+        (r"\b(?:pinto|pwerta)\b", " pinto "),
+    )
+    folded = f" {text} "
+    for pattern, replacement in folds:
+        folded = re.sub(pattern, replacement, folded)
+    return re.sub(r"\s+", " ", folded).strip()
+
+
 import inference_runtime as ir
 
 try:
@@ -94,14 +127,19 @@ def init_rag_engine():
     vector_store = ChromaVectorStore(chroma_collection=chroma_collection)
     storage_context = StorageContext.from_defaults(vector_store=vector_store)
 
-    embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-m3")
-    llm = Ollama(model="llama3", request_timeout=120.0)
+    # Keep the embedder on CPU. Loading bge-m3 onto a full GPU aborts the
+    # sector transformers that are already resident, and every later vote fails.
+    embed_model = HuggingFaceEmbedding(model_name="BAAI/bge-m3", device="cpu")
+    llm = Ollama(model="llama3", temperature=0, request_timeout=120.0)
 
-    documents = SimpleDirectoryReader("./naga_knowledge_base", required_exts=[".txt"]).load_data()
-    index = VectorStoreIndex.from_documents(
-        documents, storage_context=storage_context, embed_model=embed_model
-    )
-    return index.as_query_engine(llm=llm)
+    if chroma_collection.count() > 0:
+        index = VectorStoreIndex.from_vector_store(vector_store, embed_model=embed_model)
+    else:
+        documents = SimpleDirectoryReader("./naga_knowledge_base", required_exts=[".txt"]).load_data()
+        index = VectorStoreIndex.from_documents(
+            documents, storage_context=storage_context, embed_model=embed_model
+        )
+    return index.as_query_engine(llm=llm, embed_model=embed_model)
 
 
 query_engine = None
@@ -111,14 +149,14 @@ def _boot_rag_engine():
     flag = os.environ.get("BRGY_INIT_RAG", "auto").strip().lower()
     if flag in ("0", "false", "no", "off"):
         print("[INFO] LlamaIndex RAG boot skipped", flush=True)
-        return
-    try:
-        query_engine = init_rag_engine()
-        set_query_engine(query_engine)
-        print("[OK] LlamaIndex + Llama 3 query engine ready", flush=True)
-    except (Exception, KeyboardInterrupt) as _rag_err:
-        print(f"[WARN] RAG engine unavailable, using retrieval templates: {_rag_err}", flush=True)
-        query_engine = None
+    else:
+        try:
+            query_engine = init_rag_engine()
+            set_query_engine(query_engine)
+            print("[OK] LlamaIndex + Llama 3 query engine ready", flush=True)
+        except (Exception, KeyboardInterrupt) as _rag_err:
+            print(f"[WARN] RAG engine unavailable, using retrieval templates: {_rag_err}", flush=True)
+            query_engine = None
 
 threading.Thread(target=_boot_rag_engine, daemon=True, name="boot-rag").start()
 
@@ -244,7 +282,7 @@ def detect_language(text: str) -> str:
     bikol_markers = {
         "ido", "idu", "gadan", "pundido", "dalan", "balay", "sana", "patawag",
         "dae", "dai", "saamo", "saamong", "harong", "uran", "ma-uran", "kanto", "aki", "suodma",
-        "gurang", "tugang", "maray", "marhay", "igwa", "mayo", "duman", "digdi", "tano", "madya", "sain",
+        "gurang", "tugang", "maray", "marhay", "igwa", "mayo", "duman", "digdi", "igdi", "tano", "madya", "sain",
         "pano", "tabi", "siring", "ngani", "simbag", "nakakaabot", "matiis", "saindo",
         "kamu", "kasuodma", "nindo", "kamo", "bako", "iyo", "masiram", "tubo",
         "aldaw", "aga", "banggi", "dios", "mabalos", "dulom", "tinampo", "bulong", "umboy",
@@ -282,6 +320,10 @@ def detect_language(text: str) -> str:
     fil_matches = sum(1 for w in words if w in filipino_markers)
     eng_matches = sum(1 for w in words if w in english_markers)
 
+    # Closed-class Bikol words beat the classifier. "igdi / kamo / nin" was labeled Tagalog.
+    if complaint_language(text) == "Bikol-Naga":
+        return "Bikol-Naga"
+
     # 1. Primary: Use trained Machine Learning Language Classifier (98.8% Accuracy)
     if ir.language_model is not None:
         try:
@@ -304,6 +346,162 @@ def detect_language(text: str) -> str:
         return "English"
 
     return "Bikol-Naga"
+
+
+def resident_status_reply(user_text: str, triage: dict) -> str:
+    """Resident-facing status line in the same language as the complaint."""
+    sec = triage.get("sector")
+    sent = triage.get("sentiment")
+    prio = triage.get("priority")
+    plan = triage.get("action_plan") or {}
+    ordinance = plan.get("ordinance") or "Barangay Governance Protocol"
+    low = (user_text or "").lower()
+    language = canonical_reply_language(triage.get("language"), user_text or "")
+    topic = _action_topic(sec or "", user_text or "")
+    pack_status = ((_ACTION_TOPICS.get(topic) or {}).get("status") or {}).get(language)
+    if pack_status:
+        return pack_status.format(ord=ordinance)
+
+    signals = build_signals(user_text or "")
+    waste_words = (
+        "basura", "kanal", "nakabara", "barado", "kalat", "baho", "udo", "estero",
+        "dumi", "supot", "sako", "tambak", "waste", "rotting", "langaw", "sulasok",
+    )
+    if signals["is_info_question"] and not signals["has_filth"] and not signals["has_carcass"]:
+        key = "info"
+    elif signals["praise"] and not signals["has_filth"] and not signals["grievance"] and not signals["has_theft"]:
+        key = "positive"
+    elif sec == "Health & Sanitation" and (signals["has_carcass"] or any(w in low for w in ["kagat", "nakagat", "bangkay", "gadan"])):
+        key = "health_animal"
+    elif sec == "Health & Sanitation" and _health_incident(low) == "collection":
+        key = "collection"
+    elif sec == "Health & Sanitation" and _health_incident(low) == "creek":
+        key = "creek"
+    elif sec == "Health & Sanitation" and any(w in low for w in ["dengue", "lamok", "namok", "fogging", "misting"]):
+        key = "health_dengue"
+    elif sec == "Health & Sanitation" and (signals["is_sanitation"] or any(w in low for w in waste_words)):
+        key = "health_waste"
+    elif sec == "Health & Sanitation":
+        key = "health"
+    elif signals["has_electrical_hazard"]:
+        key = "electrical"
+    elif signals["has_theft"]:
+        key = "theft"
+    elif signals["has_fallen_hazard"] and any(w in low for w in ["pader", "pundasyon", "matumba", "maluyahon"]):
+        key = "collapse"
+    elif sec == "Public Infrastructure" and any(w in low for w in ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "kuryente"]):
+        key = "streetlight"
+    elif sec == "Public Infrastructure" and any(w in low for w in ["kanal", "estero", "barado", "basura", "drainage", "declog"]):
+        key = "drainage"
+    elif sec == "Public Infrastructure":
+        key = "infra"
+    elif sec == "Peace & Order" and any(w in low for w in ["videoke", "karaoke", "ingay", "ribok", "karibokan", "curfew", "patugtog"]):
+        key = "noise"
+    elif sec == "Peace & Order" and signals["has_noise_disturbance"]:
+        key = "disturbance"
+    elif sec == "Peace & Order":
+        key = "lupon"
+    elif signals["has_dangling_cable"]:
+        key = "cable"
+    elif signals["has_unlit_thoroughfare"]:
+        key = "unlit"
+    elif sec == "Public Safety" and signals["has_parking_obstruction"]:
+        key = "parking"
+    elif sec == "Public Safety" and any(w in low for w in ["kaskas", "eskwelahan", "eskwela", "estudyante", "paaralan", "tricycle", "nagmomotor"]):
+        key = "school"
+    elif sec == "Public Safety" and prio == "Urgent":
+        key = "urgent"
+    elif sec == "Public Safety":
+        key = "safety"
+    elif prio == "Urgent":
+        key = "urgent"
+    elif sent == "Positive":
+        key = "positive"
+    else:
+        key = "admin"
+
+    messages = {
+        "Bikol-Naga": {
+            "urgent": "Agarang aksyon: Nairekord an report mo bilang URGENT. Naalerto na an naka-duty na Barangay Tanod asin BPAT para magresponso sa lugar sa laog nin 15 minutos, susog sa {ord}.",
+            "health_animal": "Kalusugan asin hayop: Nairekord an report mo manungod sa gadan na hayop o rabies. Ipinadara na an Barangay Sanitation Committee asin City Veterinary Office para sa sanitary containment, chlorinated lime disinfection, asin deep burial, susog sa {ord}.",
+            "collection": "Dai naaagi an truck: Nairekord an report mo manungod sa mga supot na nagkakalarat sa kanto na kinakalkal kan mga ayam. Ipinasa ini sa CENRO asin sa collection crew para hakoton, susog sa {ord}.",
+            "creek": "Sapa, ulod, asin namok: Nairekord an report mo manungod sa sapa sa purok, sa ulod, asin sa mga aking nagkakarulugad. Ipasiyasat ini kan BHW, lilinigan an sapa, asin darhon an mga aki sa Health Station, susog sa {ord}.",
+            "health_dengue": "Dengue asin lamok: Nairekord an report mo manungod sa pinag-iitlogan nin lamok. Ipinasa ini sa Barangay Health Workers (BHW) para sa Aksyon 4S search-and-destroy asin misting, susog sa {ord}.",
+            "health_waste": "Basura asin kanal: Nairekord an report mo manungod sa basura na nakabara o nagkakalat. Ipinasa ini sa Barangay Sanitation Committee asin CENRO para sa paglinig asin paghakot, susog sa {ord}.",
+            "electrical": "Peligro sa kuryente: Nairekord an report mo manungod sa transformer o linya na nagkikirislap. Ilalayo an mga tawo asin apudon an CASURECO II, susog sa {ord}.",
+            "theft": "Nakawan: Nairekord an report mo manungod sa nakawan o pinasok na lugar. Ipinadara an Tanod para sa blotter asin referral sa PNP, susog sa {ord}.",
+            "collapse": "Peligro na matumba: Nairekord an report mo manungod sa pader o estruktura na pwedeng matumba. Ilalayo an mga tawo asin ipapasyar ini sa engineering, susog sa {ord}.",
+            "disturbance": "Gulo sa lugar: Nairekord an report mo manungod sa irinuman, sigaw, o batuhan. Ipinadara an Tanod para pahaleon an gulo asin itala sa blotter, susog sa {ord}.",
+            "info": "Impormasyon: Ini tanong manungod sa schedule o serbisyo, bako insidente. Ipinasa sa opisina na igwa kan schedule, susog sa {ord}.",
+            "cable": "Nakalawit na kable: Nairekord an report mo. Ilalayo an mga tawo sa kawad asin apudon an CASURECO II, susog sa {ord}.",
+            "unlit": "Madiklom na dalan: Nairekord an report mo manungod sa dalan na mayong ilaw. May hazard marker muna, tapos ipapasyar an ilaw, susog sa {ord}.",
+            "health": "Kalusugan asin sanitasyon: Nairekord an report mo asin ipinasa sa Barangay Health Station asin City Health Office para sa agarang inspeksyon, susog sa {ord}.",
+            "streetlight": "Poste nin ilaw: Nairekord an report mo manungod sa pundidong poste o ilaw. Ipinasa ini sa Barangay Committee on Infrastructure asin CASURECO II para sa inspeksyon asin pagsalida kan fixture, susog sa {ord}.",
+            "drainage": "Drainage asin basura: Nairekord an report mo manungod sa baradong kanal o natiripon na basura. Nakaiskedyul ini sa Barangay Clean-up Crew asin CENRO/SWMO para sa paglinig, susog sa {ord}.",
+            "infra": "Pampublikong imprastraktura: Nairekord an report mo manungod sa sira na kalsada o tulay. Ipinasa ini sa City Engineering Office asin Barangay Works Committee para sa inspeksyon asin pag-ayo, susog sa {ord}.",
+            "noise": "Kapayapaan asin ribok: Nairekord an reklamo mo manungod sa sobrang videoke o ribok. Ipinadara an naka-duty na BPAT Tanod para ipatupad an Naga City Quiet Hours (10:00 PM – 6:00 AM) asin magtao nin verbal citation, susog sa {ord}.",
+            "lupon": "Kapayapaan asin Lupon Tagapamayapa: Nairekord an dispute mo sa Lupon Docket. Nakagibo an sistema nin KP Form No. 7 (Complainant's Grievance) para sa conciliation asin patawag sa Lupon Tagapamayapa, susog sa {ord}.",
+            "parking": "Pampublikong kaligtasan: Nairekord an report mo manungod sa nakaparadang salakay asin naiipot na daanan. Inspesyunan kan BPAT / Tanod an lugar, papahaleon an nagsasalakay na sasakyan, asin ibalik an ligtas na daanan, susog sa {ord}.",
+            "school": "Pampublikong kaligtasan: Nairekord an report mo manungod sa padagos na pagmaneho asin kakulangan nin Tanod harani sa eskwelahan. Hinahagad an BPAT / Tanod para sa traffic control sa oras nin dismissal, susog sa {ord}.",
+            "safety": "Pampublikong kaligtasan: Nairekord an report mo manungod sa peligro sa komunidad. Ipinadara an BPAT asin Tanod para sa beripikasyon sa lugar asin pagrekord kan insidente, susog sa {ord}.",
+            "positive": "Salamat sa positibong feedback asin kooperasyon mo sa administrasyon kan barangay. Padagos kaming nagseserbisyo nin maabtik asin hayag.",
+            "admin": "Nairekord an inquiry o transaksyon mo sa Barangay Secretary Front Desk, susog sa {ord}.",
+        },
+        "Filipino": {
+            "urgent": "Agarang aksyon: Naitala ang report mo bilang URGENT. Naalerto na ang naka-duty na Barangay Tanod at BPAT para tumugon sa lugar sa loob ng 15 minuto, alinsunod sa {ord}.",
+            "health_animal": "Kalusugan at hayop: Naitala ang report mo tungkol sa patay na hayop o rabies. Ipinadala na ang Barangay Sanitation Committee at City Veterinary Office para sa sanitary containment, chlorinated lime disinfection, at deep burial, alinsunod sa {ord}.",
+            "collection": "Hindi dumaan ang truck: Naitala ang report mo tungkol sa mga supot na nagkalat sa kanto na kinakalkal ng mga aso. Ipinasa ito sa CENRO at sa collection crew para hakutin, alinsunod sa {ord}.",
+            "creek": "Sapa, ulod, at lamok: Naitala ang report mo tungkol sa sapa sa purok, sa ulod, at sa mga batang nagkakarulugad. Ipasisuri ito ng BHW, lilinisin ang sapa, at dadalhin ang mga bata sa Health Station, alinsunod sa {ord}.",
+            "health_dengue": "Dengue at lamok: Naitala ang report mo tungkol sa pinangingitlugan ng lamok. Ipinasa ito sa Barangay Health Workers (BHW) para sa Aksyon 4S search-and-destroy at misting, alinsunod sa {ord}.",
+            "health_waste": "Basura at kanal: Naitala ang report mo tungkol sa basurang nakabara o nagkalat. Ipinasa ito sa Barangay Sanitation Committee at CENRO para sa paglilinis at paghakot, alinsunod sa {ord}.",
+            "electrical": "Panganib sa kuryente: Naitala ang report mo tungkol sa transformer o linyang may spark. Ilalayo ang mga tao at tatawagan ang CASURECO II, alinsunod sa {ord}.",
+            "theft": "Nakawan: Naitala ang report mo tungkol sa pagnanakaw o pasok sa lugar. Ipinadala ang Tanod para sa blotter at referral sa PNP, alinsunod sa {ord}.",
+            "collapse": "Panganib na matumba: Naitala ang report mo tungkol sa pader o estrukturang maaaring matumba. Ilalayo ang mga tao at ipapasyal ito sa engineering, alinsunod sa {ord}.",
+            "disturbance": "Gulo sa lugar: Naitala ang report mo tungkol sa inuman, sigawan, o batuhan. Ipinadala ang Tanod para pigilan ang gulo at itala sa blotter, alinsunod sa {ord}.",
+            "info": "Impormasyon: Tanong ito tungkol sa schedule o serbisyo, hindi insidente. Ipinasa sa opisina na may hawak ng schedule, alinsunod sa {ord}.",
+            "cable": "Nakalawit na kable: Naitala ang report mo. Ilalayo ang mga tao sa kawad at tatawagan ang CASURECO II, alinsunod sa {ord}.",
+            "unlit": "Madilim na kalsada: Naitala ang report mo tungkol sa kalsadang walang ilaw. May hazard marker muna, tapos ipapasyal ang ilaw, alinsunod sa {ord}.",
+            "health": "Kalusugan at sanitasyon: Naitala ang report mo at ipinasa sa Barangay Health Station at City Health Office para sa agarang inspeksyon, alinsunod sa {ord}.",
+            "streetlight": "Poste ng ilaw: Naitala ang report mo tungkol sa sirang poste o ilaw. Ipinasa ito sa Barangay Committee on Infrastructure at CASURECO II para sa inspeksyon at pagpapalit ng fixture, alinsunod sa {ord}.",
+            "drainage": "Drainage at basura: Naitala ang report mo tungkol sa baradong kanal o naipong basura. Naka-iskedyul ito sa Barangay Clean-up Crew at CENRO/SWMO para sa paglilinis, alinsunod sa {ord}.",
+            "infra": "Pampublikong imprastraktura: Naitala ang report mo tungkol sa sirang kalsada o tulay. Ipinasa ito sa City Engineering Office at Barangay Works Committee para sa inspeksyon at pagkukumpuni, alinsunod sa {ord}.",
+            "noise": "Kapayapaan at ingay: Naitala ang reklamo mo tungkol sa malakas na videoke o ingay. Ipinadala ang naka-duty na BPAT Tanod para ipatupad ang Naga City Quiet Hours (10:00 PM – 6:00 AM) at magbigay ng verbal citation, alinsunod sa {ord}.",
+            "lupon": "Kapayapaan at Lupon Tagapamayapa: Naitala ang dispute mo sa Lupon Docket. Nakagawa ang sistema ng KP Form No. 7 (Complainant's Grievance) para sa conciliation at patawag sa Lupon Tagapamayapa, alinsunod sa {ord}.",
+            "parking": "Pampublikong kaligtasan: Naitala ang report mo tungkol sa nakaharang na sasakyan at masisikip na daanan. Iinspeksyon ng BPAT / Tanod ang lugar, papalayasin ang nakaharang na sasakyan, at ibabalik ang ligtas na daanan, alinsunod sa {ord}.",
+            "school": "Pampublikong kaligtasan: Naitala ang report mo tungkol sa mabilis na pagmamaneho at kakulangan ng Tanod malapit sa paaralan. Hiniling ang BPAT / Tanod para sa traffic control sa oras ng dismissal, alinsunod sa {ord}.",
+            "safety": "Pampublikong kaligtasan: Naitala ang report mo tungkol sa panganib sa komunidad. Ipinadala ang BPAT at Tanod para sa beripikasyon sa lugar at pagtatala ng insidente, alinsunod sa {ord}.",
+            "positive": "Salamat sa positibong feedback at kooperasyon mo sa administrasyon ng barangay. Patuloy kaming maglilingkod nang maagap at hayag.",
+            "admin": "Naitala ang inquiry o transaksyon mo sa Barangay Secretary Front Desk, alinsunod sa {ord}.",
+        },
+        "English": {
+            "urgent": "Emergency Alert / Immediate Response: Your report has been officially categorized as URGENT. On-duty Barangay Tanod and BPAT patrol units have been alerted for immediate scene response within 15 minutes pursuant to {ord}.",
+            "health_animal": "Public Health & Animal Sanitation: Your report regarding a dead animal or rabies hazard has been recorded. The Barangay Sanitation Committee and City Veterinary Office have been dispatched for sanitary containment, chlorinated lime disinfection, and deep burial pursuant to {ord}.",
+            "collection": "Missed collection: Your report is logged. The garbage truck has not passed and bags at the corner are being rummaged by dogs. This goes to CENRO and the collection crew for hauling pursuant to {ord}.",
+            "creek": "Creek, worms, and mosquitoes: Your report about the creek, the worms, and the children with sores is logged. The BHW will inspect and clean the creek and refer the children to the Health Station pursuant to {ord}.",
+            "health_dengue": "Dengue & Vector-Borne Disease Control: Your report regarding mosquito breeding grounds and dengue risk has been recorded. It has been referred to Barangay Health Workers (BHW) for Aksyon 4S search-and-destroy inspection and targeted misting pursuant to {ord}.",
+            "health_waste": "Waste and canal: Your report about scattered or rotting garbage has been recorded. It has been referred to the Barangay Sanitation Committee and CENRO for clearing and hauling pursuant to {ord}.",
+            "electrical": "Electrical hazard: Your report of a sparking transformer or line has been recorded. People will be kept away and CASURECO II will be called pursuant to {ord}.",
+            "theft": "Theft: Your report of a break-in or stolen property has been recorded. The Tanod will blotter it and refer it to the PNP pursuant to {ord}.",
+            "collapse": "Collapse risk: Your report of a wall or structure that may fall has been recorded. People will be kept away and engineering will inspect it pursuant to {ord}.",
+            "disturbance": "Public disturbance: Your report of drinking, shouting, or stone-throwing has been recorded. The Tanod will stop the disturbance and blotter it pursuant to {ord}.",
+            "info": "Information: This is a question about a schedule or a service, not an incident. It was sent to the office that keeps the schedule pursuant to {ord}.",
+            "cable": "Dangling cable: Your report has been recorded. People will be kept away from the wire and CASURECO II will be called pursuant to {ord}.",
+            "unlit": "Unlit road: Your report of a road with no working lights has been recorded. A hazard marker goes up first, then the lights are inspected pursuant to {ord}.",
+            "health": "Public Health & Sanitation: Your public health report has been recorded and referred to the Barangay Health Station and City Health Office for immediate sanitary inspection pursuant to {ord}.",
+            "streetlight": "Public Infrastructure / Streetlight Restoration: Your report regarding a damaged streetlight or electrical fixture has been recorded. It has been endorsed to the Barangay Committee on Infrastructure and CASURECO II for joint technical inspection and fixture replacement pursuant to {ord}.",
+            "drainage": "Drainage & Waste Management: Your report regarding blocked drainage or solid waste accumulation has been recorded. It has been scheduled with the Barangay Clean-up Crew and CENRO/SWMO for desilting and declogging pursuant to {ord}.",
+            "infra": "Public Infrastructure: Your report regarding damaged public road or bridge facilities has been recorded and endorsed to the City Engineering Office and Barangay Works Committee for inspection and structural repair pursuant to {ord}.",
+            "noise": "Peace & Order / Anti-Noise Enforcement: Your complaint regarding excessive videoke or noise disturbance has been recorded. The on-duty BPAT Tanod patrol has been deployed to enforce Naga City Quiet Hours (10:00 PM – 6:00 AM) and issue an official verbal citation pursuant to {ord}.",
+            "lupon": "Peace & Order / Lupon Tagapamayapa: Your dispute report has been recorded in the Lupon Docket. The system has auto-generated KP Form No. 7 (Complainant's Grievance) for formal conciliation and summons issuance before the Lupon Tagapamayapa pursuant to {ord}.",
+            "parking": "Public Safety / Illegal Parking & Pedestrian Hazard: Your report regarding obstructive parking and a narrowed walkway has been recorded. On-duty BPAT / Tanod units will inspect the corridor, clear blocking vehicles, and restore a safe pedestrian path pursuant to {ord}.",
+            "school": "Public Safety / School-Zone Traffic Control: Your report regarding reckless driving and the lack of Tanod assistance near the school has been recorded. BPAT / Tanod deployment for dismissal-hour traffic control and student crossing assistance has been requested pursuant to {ord}.",
+            "safety": "Public Safety & Community Security: Your report regarding this community safety hazard has been recorded. The Barangay Peacekeeping Action Team (BPAT) and Tanod patrol have been mobilized for scene verification and incident recording pursuant to {ord}.",
+            "positive": "Civic Feedback: Thank you for your positive feedback and cooperation with our barangay administration! We remain dedicated to prompt, transparent public service.",
+            "admin": "Administrative Services: Your inquiry or transaction request has been recorded at the Barangay Secretary Front Desk pursuant to {ord}.",
+        },
+    }
+    return messages[language][key].format(ord=ordinance)
+
 
 def analyze_message_intent(text: str) -> dict:
     text_lower = text.strip().lower()
@@ -527,59 +725,27 @@ def classify_complaint(raw_text: str) -> dict:
         except Exception:
             sector = None
 
-    # Calculate keyword scores with word boundaries & common verb affixes
-    sector_scores = {}
-    for s, kws in SECTOR_KEYWORDS.items():
-        score = 0
-        for k in kws:
-            pattern = r"\b(?:(?:nag|mag|nagka|pinag)[a-z]{0,4})?" + re.escape(k) + r"\b"
-            if re.search(pattern, text):
-                score += 2 if " " in k else 1
-        sector_scores[s] = score
+    if not sector and ir.tfidf_sector_model is not None:
+        try:
+            sector = normalize_sector(str(ir.tfidf_sector_model.predict([original_input])[0]))
+            used_ml_sector = True
+        except Exception:
+            sector = None
 
-    best_kw_sec = max(sector_scores, key=sector_scores.get) if max(sector_scores.values()) > 0 else None
-
-    # SAFETY-FIRST DOMAIN GUARDRAILS:
-    signals = build_signals(original_input)
-    has_weapons = signals["has_weapon_hazard"]
-    has_health_hazard = bool(re.search(
-        r'\b(dengue|lamok|fogging|misting|larvicidal|rabies|kagat|gadan|'
-        r'patay|bangkay|hiringgilya|septic|udo|udu|mabataon|mabata|parong)\b',
-        text,
-    ))
-    has_fistfight_violence = bool(re.search(
-        r'(suntuk|suntok|rambul|away|alitan|bugbug|bugbog|patrol|bpat|tanod)',
-        text,
-    ))
-    has_videoke_dispute = signals["has_noise_disturbance"] or bool(re.search(
-        r'\b(alitan|lupon|patawag|kp form|utang)\b',
-        text,
-    )) or has_fistfight_violence
-    has_road_safety = bool(signals.get("has_road_safety"))
-    # Damage/utility only. "sa kalsada" is a location, not a road-repair ticket.
-    has_infra = bool(signals.get("has_strong_infra")) and not has_road_safety
-    is_civic_inquiry = is_administrative_inquiry(original_input) and not (
-        has_weapons or has_health_hazard or has_videoke_dispute or has_infra or has_road_safety
-    )
-
-    if has_weapons or has_road_safety:
-        sector = "Public Safety"
-    elif has_health_hazard:
-        sector = "Health & Sanitation"
-    elif has_videoke_dispute:
-        sector = "Peace & Order"
-    elif is_civic_inquiry:
-        sector = "Others / General"
-    elif has_infra:
-        sector = "Public Infrastructure"
-    elif best_kw_sec and sector_scores[best_kw_sec] >= 3 and ml_sec_prob < 0.45:
-        # Strong lexicon only; do not let a weak keyword veto the trained models.
-        sector = best_kw_sec
-    elif not sector or (ml_sec_prob < 0.40 and best_kw_sec and sector_scores[best_kw_sec] > 0):
-        sector = best_kw_sec if best_kw_sec else (sector or "Others / General")
-    elif not sector:
-        sector = "Others / General"
-
+    # Keyword fallback only when the trained model returns nothing.
+    # Manuscript overrides happen once, in calibrate_triage, so a weak word
+    # such as "utang" or "poste" cannot replace the model first.
+    if not sector:
+        sector_scores = {}
+        for s, kws in SECTOR_KEYWORDS.items():
+            score = 0
+            for k in kws:
+                pattern = r"\b(?:(?:nag|mag|nagka|pinag)[a-z]{0,4})?" + re.escape(k) + r"\b"
+                if re.search(pattern, text):
+                    score += 2 if " " in k else 1
+            sector_scores[s] = score
+        best_kw_sec = max(sector_scores, key=sector_scores.get) if sector_scores and max(sector_scores.values()) > 0 else None
+        sector = best_kw_sec or "Others / General"
     sector = normalize_sector(sector)
 
     # 3. Sentiment Classification & Score
@@ -595,17 +761,15 @@ def classify_complaint(raw_text: str) -> dict:
         except Exception:
             sentiment = None
 
-    # Domain sentiment calibration: grievances reporting hazards, noise, pests, disputes or damage are Negative
-    inherent_negative = has_weapons or has_health_hazard or has_fistfight_violence or (
-        bool(signals.get("has_fixture_infra")) and bool(signals.get("has_dark_hazard"))
-    ) or bool(re.search(
-        r'\b(sira|raot|pundido|ingay|ribok|away|rambulan|utang|barado|'
-        r'nahaharangan|perwisyo|madulom|delikado|peligro)\b',
-        text,
-    ))
-    if inherent_negative and sentiment != "Negative":
-        sentiment = "Negative"
-        confidence_val = max(92, confidence_val)
+    if sentiment is None and ir.tfidf_sentiment_model is not None:
+        try:
+            sentiment = str(ir.tfidf_sentiment_model.predict([original_input])[0])
+            if hasattr(ir.tfidf_sentiment_model, "predict_proba"):
+                sentiment_prob = float(max(ir.tfidf_sentiment_model.predict_proba([original_input])[0]))
+                confidence_val = int(sentiment_prob * 100)
+            used_ml_sentiment = True
+        except Exception:
+            sentiment = None
 
     if sentiment is not None:
         mag = sentiment_prob if sentiment_prob is not None else 0.85
@@ -633,17 +797,15 @@ def classify_complaint(raw_text: str) -> dict:
         except Exception:
             priority = None
 
-    if has_weapons or bool(re.search(r'(sunog|apoy|live wire|saksak|baril|sundang|suntuk|suntok|rambul|inatake|emergency)', text)):
-        priority = "Urgent"
-    elif has_health_hazard or bool(re.search(r'\b(dengue|rabies|kagat ng aso|ospital|bangkay|gadan)\b', text)):
-        priority = "Urgent" if any(w in text for w in ["outbreak", "ospital", "dami", "darakula", "dakol"]) else "High"
-    elif not priority or priority == "Low":
-        if (sector in ("Public Safety", "Public Infrastructure") and score <= -0.40) or inherent_negative:
-            priority = "High" if sector in ("Public Safety", "Health & Sanitation") else "Medium"
-        elif score <= -0.10:
-            priority = "Medium"
-        else:
-            priority = "Low"
+    if not priority and ir.tfidf_priority_model is not None:
+        try:
+            priority = str(ir.tfidf_priority_model.predict([original_input])[0])
+            used_ml_priority = True
+        except Exception:
+            priority = None
+
+    if not priority:
+        priority = "Medium" if sentiment == "Negative" else "Low"
 
     calibration = calibrate_triage(original_input, sector, sentiment, priority)
     # Single 5-sector authority: Safety, Peace, Health, Infrastructure, Others/Admin.
@@ -670,7 +832,9 @@ def classify_complaint(raw_text: str) -> dict:
     # 5. RAG Action Plan Generation
     action_plan = None
     try:
-        action_plan = generate_action_plan(text, sector, priority, query_engine=query_engine)
+        action_plan = generate_action_plan(
+            text, sector, priority, query_engine=query_engine, reply_language=language
+        )
         precedent = f"{action_plan['ordinance']} | Precedent: {action_plan['precedent']}"
     except Exception:
         precedent = PRECEDENT_MAP.get(sector, PRECEDENT_MAP["Others / General"])
@@ -738,7 +902,7 @@ def load_ragas_metrics(case_code: str | None = None, plan: dict | None = None) -
                 "faithfulness": ragas_data.get("faithfulness"),
                 "answer_relevance": ragas_data.get("answer_relevance"),
                 "context_precision": ragas_data.get("context_precision"),
-                "evaluator_method": ragas_data.get("evaluator_method") or "RAGAS",
+                "evaluator_method": ragas_data.get("evaluator_method") or "bilingual lexical check",
                 "evaluated_at": ragas_data.get("evaluated_at"),
             }
     return metrics
@@ -766,9 +930,11 @@ def make_ragas_metrics_ui(metrics: dict | None) -> ft.Control:
         )
     )
     if has_scores:
-        method = metrics.get("evaluator_method") or "RAGAS"
+        method = metrics.get("evaluator_method") or "bilingual lexical check"
         evaluated_at = str(metrics.get("evaluated_at") or "").replace("T", " ")[:19]
-        caption = f"Stored {method} evaluation"
+        caption = "Steps checked against the retrieved ordinance"
+        if "RAGAS" == str(method).strip():
+            caption = "Library RAGAS evaluation"
         if evaluated_at:
             caption += f" · {evaluated_at}"
     else:
@@ -2761,59 +2927,7 @@ def main(page: ft.Page):
             current_session_case["tracking_pin"] = tracking_pin
 
             def generate_conversational_response(user_text: str, triage: dict) -> str:
-                sec = triage["sector"]
-                sent = triage["sentiment"]
-                prio = triage["priority"]
-                plan = triage.get("action_plan", {})
-                ord_name = plan.get("ordinance", "Barangay Governance Protocol")
-                t_low = user_text.lower()
-
-                if prio == "Urgent":
-                    return f"Emergency Alert / Immediate Response: Your report has been officially categorized as URGENT. On-duty Barangay Tanod and BPAT patrol units have been alerted for immediate scene response within 15 minutes pursuant to {ord_name}."
-
-                if sec == "Health & Sanitation":
-                    if any(w in t_low for w in ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "patay", "bangkay"]):
-                        return f"Public Health & Animal Sanitation: Your report regarding a dead animal or rabies hazard has been recorded. The Barangay Sanitation Committee and City Veterinary Office have been dispatched for sanitary containment, chlorinated lime disinfection, and deep burial pursuant to {ord_name}."
-                    elif any(w in t_low for w in ["dengue", "lamok", "fogging", "misting"]):
-                        return f"Dengue & Vector-Borne Disease Control: Your report regarding mosquito breeding grounds and dengue risk has been recorded. It has been referred to Barangay Health Workers (BHW) for Aksyon 4S search-and-destroy inspection and targeted misting pursuant to {ord_name}."
-                    else:
-                        return f"Public Health & Sanitation: Your public health report has been recorded and referred to the Barangay Health Station and City Health Office for immediate sanitary inspection pursuant to {ord_name}."
-
-                elif sec == "Public Infrastructure":
-                    if any(w in t_low for w in ["street light", "streetlight", "ilaw", "poste", "bumbilya", "pundido", "kuryente"]):
-                        return f"Public Infrastructure / Streetlight Restoration: Your report regarding a damaged streetlight or electrical fixture has been recorded. It has been endorsed to the Barangay Committee on Infrastructure and CASURECO II for joint technical inspection and fixture replacement pursuant to {ord_name}."
-                    elif any(w in t_low for w in ["kanal", "estero", "barado", "basura", "drainage", "declog"]):
-                        return f"Drainage & Waste Management: Your report regarding blocked drainage or solid waste accumulation has been recorded. It has been scheduled with the Barangay Clean-up Crew and CENRO/SWMO for desilting and declogging pursuant to {ord_name}."
-                    else:
-                        return f"Public Infrastructure: Your report regarding damaged public road or bridge facilities has been recorded and endorsed to the City Engineering Office and Barangay Works Committee for inspection and structural repair pursuant to {ord_name}."
-
-                elif sec == "Peace & Order":
-                    if any(w in t_low for w in ["videoke", "karaoke", "ingay", "ribok", "karibokan", "curfew", "patugtog", "inuman"]):
-                        return f"Peace & Order / Anti-Noise Enforcement: Your complaint regarding excessive videoke or noise disturbance has been recorded. The on-duty BPAT Tanod patrol has been deployed to enforce Naga City Quiet Hours (10:00 PM – 6:00 AM) and issue an official verbal citation pursuant to {ord_name}."
-                    else:
-                        return f"Peace & Order / Lupon Tagapamayapa: Your dispute report has been recorded in the Lupon Docket. The system has auto-generated KP Form No. 7 (Complainant's Grievance) for formal conciliation and summons issuance before the Lupon Tagapamayapa pursuant to {ord_name}."
-
-                elif sec == "Public Safety":
-                    if any(w in t_low for w in ["nakaparada", "naka-parada", "parking", "balingasagon", "naglalakad", "daanan", "sadiit"]):
-                        return (
-                            "Public Safety / Illegal Parking & Pedestrian Hazard: Your report regarding "
-                            "obstructive parking and a narrowed walkway has been recorded. On-duty BPAT / "
-                            f"Tanod units will inspect the corridor, clear blocking vehicles, and restore a "
-                            f"safe pedestrian path pursuant to {ord_name}."
-                        )
-                    if any(w in t_low for w in ["kaskas", "eskwelahan", "eskwela", "estudyante", "paaralan", "tricycle", "nagmomotor", "tanod"]):
-                        return (
-                            "Public Safety / School-Zone Traffic Control: Your report regarding reckless "
-                            "driving and the lack of Tanod assistance near the school has been recorded. "
-                            "BPAT / Tanod deployment for dismissal-hour traffic control and student crossing "
-                            f"assistance has been requested pursuant to {ord_name}."
-                        )
-                    return f"Public Safety & Community Security: Your report regarding this community safety hazard has been recorded. The Barangay Peacekeeping Action Team (BPAT) and Tanod patrol have been mobilized for scene verification and incident recording pursuant to {ord_name}."
-
-                else:
-                    if sent == "Positive":
-                        return "Civic Feedback: Thank you for your positive feedback and cooperation with our barangay administration! We remain dedicated to prompt, transparent public service."
-                    return f"Administrative Services: Your inquiry or transaction request has been recorded at the Barangay Secretary Front Desk pursuant to {ord_name}."
+                return resident_status_reply(user_text, triage)
 
             conversational_reply = generate_conversational_response(val, classified)
 

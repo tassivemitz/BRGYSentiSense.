@@ -2,9 +2,9 @@
   "title": "MULTILINGUAL SENTIMENT ANALYSIS AND ISSUE CLASSIFICATION (BRGYSentiSense)",
   "dataset": {
     "source": "sector_training_dataset",
-    "total_samples": 129500,
-    "train_samples": 97125,
-    "test_samples": 32375,
+    "total_samples": 160625,
+    "train_samples": 59477,
+    "test_samples": 5430,
     "sectors": [
       "Health & Sanitation",
       "Others / General",
@@ -14,9 +14,20 @@
     ]
   },
   "metrics": {
-    "sector_macro_f1": 0.948,
-    "sentiment_macro_f1": 0.9951,
-    "priority_macro_f1": 0.9975,
-    "sector_accuracy": 0.948
+    "note": "Test complaints are the least-similar wording of an offense that remains in training. A random holdout of the same offense scores about 0.999. This is not the unseen-offense split.",
+    "held_out_complaints": {
+      "sector": {
+        "accuracy": 0.9265,
+        "macro_f1": 0.9192
+      },
+      "sentiment": {
+        "accuracy": 0.9982,
+        "macro_f1": 0.918
+      },
+      "priority": {
+        "accuracy": 0.9663,
+        "macro_f1": 0.9581
+      }
+    }
   }
 }

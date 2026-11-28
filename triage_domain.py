@@ -64,14 +64,14 @@ SEWAGE_SEPTIC_TERMS = (
 
 # Foul odour.
 ODOR_TERMS = (
-    "baho", "mabaho", "bantot", "mabantot", "parong", "mabataon", "mabata",
-    "amoy", "nangangamoy", "malangsi", "langsi", "smell", "smelly", "stench",
-    "stink", "foul", "odor", "odour",
+    "baho", "mabaho", "mabahong", "bantot", "mabantot", "parong", "mabataon", "mabata",
+    "amoy", "nangangamoy", "malangsi", "langsi", "sulasok", "nakakasulasok",
+    "smell", "smelly", "stench", "stink", "foul", "odor", "odour",
 )
 
 # Disease vectors and public-health hazards.
 VECTOR_TERMS = (
-    "dengue", "lamok", "langaw", "ipis", "kino", "alulunte", "ulod",
+    "dengue", "lamok", "namok", "langaw", "nilalangaw", "ipis", "kino", "alulunte", "ulod",
     "worm", "parasite", "mosquito", "fly", "flies", "cockroach", "rat", "rats",
     "germ", "germs", "bacteria", "cholera", "typhoid", "leptospirosis",
     "pagtatae", "diarrhea", "diarrhoea", "outbreak",
@@ -91,8 +91,9 @@ EXPLICIT_HEALTH_DESK_TERMS = (
 
 # Accumulated solid waste / litter.
 WASTE_ACCUMULATION_TERMS = (
-    "basura", "kalat", "litter", "garbage", "trash", "refuse", "rubbish",
-    "dumpsite", "landfill", "silt",
+    "basura", "kalat", "kalarat", "nagkakalarat", "litter", "garbage", "trash",
+    "refuse", "rubbish", "waste", "rotting", "dumpsite", "landfill", "silt",
+    "supot", "sako", "tambak",
 )
 
 # Explicit cleaning / sanitation requests.
@@ -128,8 +129,8 @@ DISPUTE_CONFLICT_TERMS = (
 # Hard public-safety hazards - these always outrank a sanitation nuisance.
 # Include Bikol-Naga spellings (suntokan, sundang) used in street reports.
 WEAPON_HAZARD_TERMS = (
-    "patalim", "baril", "kutsilyo", "saksak", "sasaksakin", "armas", "rambulan",
-    "suntukan", "suntokan", "suntok", "sundang", "tabak", "tarom", "bolo",
+    "patalim", "baril", "kutsilyo", "saksak", "sasaksakin", "armas",
+    "sundang", "tabak", "tarom", "bolo",
     "itak", "naghahamon", "hahamon", "hamon nin", "hamon ning",
     "sunog", "apoy", "live wire", "emergency",
     "inatake", "gumuho", "nahulog", "disaster", "rescue",
@@ -143,10 +144,42 @@ FIXTURE_INFRA_TERMS = (
     "tubo", "gripo", "primewater", "irigasyon", "pothole",
 )
 
-# Drainage / flood structures. Pig waste in a kanal stays Health; a clogged
-# estero without biohazard stays Infrastructure.
+# Drainage structures. "baha" is not here: Chapter 3 puts flooding in
+# Public Safety, and a clogged canal in Health & Sanitation. Construction
+# or a broken fixture still stays Public Infrastructure.
 WATERWAY_INFRA_TERMS = (
-    "kanal", "estero", "drainage", "declog", "baha",
+    "kanal", "estero", "drainage", "declog",
+)
+
+# Manuscript: an unlit road is Public Safety. A streetlight repair is not.
+UNLIT_THOROUGHFARE_PATTERN = (
+    r"\b(?:madulom\w*|madilim\w*|madiklom\w*|mag-?iirom|iirom|madipisil|"
+    r"dipisil|dilim|darkness|unlit|pitch[\s-]*black)\b"
+    r"|walang\s+ilaw"
+    r"|\bnone\b.{0,48}\b(?:lamps?|lights?|streetlights?)\b"
+    r"|\b(?:lamps?|lights?|streetlights?)\b.{0,80}\b(?:out|broken|dead|dark)\b"
+)
+ROAD_PASSAGE_PATTERN = (
+    r"\b(?:tinampo|kalsada|kalye|dalan|daan|eskinita|street|road|"
+    r"thoroughfare|kanto)\b"
+)
+
+# Chapter 3 — Public Safety: flooding, fallen trees, dangling cables.
+FLOOD_SAFETY_TERMS = (
+    "baha", "bumaha", "pagbaha", "bahang", "flash flood", "flood", "flooding",
+)
+FALLEN_HAZARD_TERMS = (
+    "natumba", "nabuwal", "tumba", "buwal", "fallen tree", "natumbang",
+    "bumagsak", "matumba",
+)
+DANGLING_CABLE_TERMS = (
+    "nakalawit", "nakalaylay", "nakabitay", "dangling",
+)
+
+# Chapter 3 — Health & Sanitation: drainage blockages, desilting, stagnant water.
+BLOCKAGE_TERMS = (
+    "barado", "baradong", "nabara", "mabara", "bara", "desilt", "desilting",
+    "silt", "stagnant",
 )
 
 # Built-environment DAMAGE / utility terms. Mere location words such as
@@ -170,7 +203,7 @@ TRAFFIC_SAFETY_TERMS = (
     "kaskas", "nagkakaskas", "nagmokaskas", "speeding", "overspeeding",
     "over speeding", "reckless", "reckless driving", "counterflow",
     "naka-counterflow", "walang helmet", "no helmet", "habal-habal",
-    "nagmomotor", "motorista", "mga nagmomotor",
+    "motorista", "sumalpok", "bumangga",
 )
 
 # Illegal / obstructive parking that squeezes walkers or rolling traffic.
@@ -192,8 +225,37 @@ PEDESTRIAN_SAFETY_TERMS = (
 
 NOISE_PEACE_TERMS = (
     "videoke", "karaoke", "ingay", "ribok", "karibokan", "karibok",
-    "curfew", "quiet hours", "hatinggabi", "patugtog", "sound system",
-    "inuman", "nag-iinuman", "nagiinuman", "lasing", "nakainom",
+    "curfew", "quiet hours", "hatinggabi", "midnight", "patugtog", "sound system",
+    "inuman", "nag-iinuman", "nagiinuman", "iirinumang", "lasing", "nakainom",
+    "intoxicated", "rambulan", "baratilya", "nagkakagulo",
+    "sigawan", "nagsisigawan", "shouting", "banging", "batuhan", "nagbabatuhan",
+    "aaraway", "nag-aaraway", "suntukan", "suntokan", "suntok",
+)
+
+# Break-in and theft. A parked vehicle can be the victim, not the offense.
+THEFT_TERMS = (
+    "nakaw", "ninakaw", "nanakaw", "pinakaw", "stolen", "theft", "holdap",
+    "pinasok", "limas", "burglary", "break-in",
+)
+
+# Sparking line or smoking transformer. "nag-aaso" here is smoke, not a dog.
+ELECTRICAL_HAZARD_PATTERN = (
+    r"\b(?:transformer|kirislap|kikirislap|spark(?:ing)?|short circuit)\b"
+    r"|(?:\b(?:kuryente|kable|kawad|cable|linya|transformer)\b.{0,48}"
+    r"\b(?:nag-?aaso|usok|smoke|spark|kirislap|kikirislap)\b)"
+    r"|(?:\b(?:nag-?aaso|usok|smoke|spark|kirislap|kikirislap)\b.{0,48}"
+    r"\b(?:kuryente|kable|kawad|cable|linya|transformer)\b)"
+)
+
+# A fire or leaking LPG tank is a safety emergency even when the resident says "amoy".
+GAS_SAFETY_TERMS = (
+    "lpg", "nagliliyab", "liyab", "tumatagas", "gas leak", "tangke ng gas",
+)
+
+# Health harm that must outrank an incidental utility word such as "kuryente".
+HEALTH_CONSEQUENCE_TERMS = (
+    "bakuna", "vaccine", "gamot", "bulong", "helang", "lagnat", "pasyente",
+    "pasyenteng", "medicine",
 )
 
 CIVIC_INQUIRY_TERMS = (
@@ -271,6 +333,10 @@ def build_signals(raw_text: str) -> dict:
     weapons = _matched_terms(text_lower, WEAPON_HAZARD_TERMS)
     fixture_infra = _matched_terms(text_lower, FIXTURE_INFRA_TERMS)
     waterway_infra = _matched_terms(text_lower, WATERWAY_INFRA_TERMS)
+    flood = _matched_terms(text_lower, FLOOD_SAFETY_TERMS)
+    fallen = _matched_terms(text_lower, FALLEN_HAZARD_TERMS)
+    dangling = _matched_terms(text_lower, DANGLING_CABLE_TERMS)
+    blockage = _matched_terms(text_lower, BLOCKAGE_TERMS)
     infra = fixture_infra + waterway_infra
     dark_hazard = _matched_terms(text_lower, DARK_HAZARD_TERMS)
     traffic = _matched_terms(text_lower, TRAFFIC_SAFETY_TERMS)
@@ -285,7 +351,17 @@ def build_signals(raw_text: str) -> dict:
         r"\b(motor|nagmomotor|tricycle|traysikel|habal-habal|sasakyan)\b",
         text_lower,
     ))
-    has_parking_obstruction = bool(parking)
+    # "nakaparadang motor nadadamay" names the victim. Obstruction needs a blocking cue.
+    obstruction_cue = bool(re.search(
+        r"\b(balingasagon|balingasag|harang|naharang|nakaharang|nahaharangan|"
+        r"daanan|sadiit|sidewalk|illegal|doble|blocking|nakaabang|bangketa)\b",
+        text_lower,
+    ))
+    parked_victim = bool(re.search(
+        r"\b(nadadamay|nadamay|nanakaw|ninakaw|stolen|nasira|nabasag|nabato|limas)\b",
+        text_lower,
+    ))
+    has_parking_obstruction = bool(parking) and obstruction_cue and not parked_victim
     has_school_zone_hazard = bool(school) and (
         bool(traffic) or missing_tanod or motor_context or bool(pedestrian)
     )
@@ -297,6 +373,10 @@ def build_signals(raw_text: str) -> dict:
         bool(traffic) or has_parking_obstruction or has_school_zone_hazard or has_pedestrian_hazard
     )
     noise = _matched_terms(text_lower, NOISE_PEACE_TERMS)
+    theft = _matched_terms(text_lower, THEFT_TERMS)
+    has_electrical_hazard = bool(re.search(ELECTRICAL_HAZARD_PATTERN, text_lower))
+    gas = _matched_terms(text_lower, GAS_SAFETY_TERMS)
+    health_consequence = _matched_terms(text_lower, HEALTH_CONSEQUENCE_TERMS)
     civic = _matched_terms(text_lower, CIVIC_INQUIRY_TERMS)
     grievance = _matched_terms(text_lower, GRIEVANCE_NEGATIVE_TERMS)
     praise = _matched_terms(text_lower, PRAISE_TERMS)
@@ -306,10 +386,50 @@ def build_signals(raw_text: str) -> dict:
     has_neighbor_dispute = bool(neighbor) and bool(dispute_conflict)
     has_explicit_lupon = _has_term(text_lower, EXPLICIT_LUPON_TERMS)
     has_explicit_health_desk = _has_term(text_lower, EXPLICIT_HEALTH_DESK_TERMS)
+    # Dirty floodwater entering homes is a sanitation case, not a declogging ticket.
+    has_contaminated_flood = bool(re.search(
+        r"\bmarumi(?:ng|n)?\b|\bmadumi\b|\bkontaminado\b",
+        text_lower,
+    )) and bool(re.search(
+        r"\b(umapaw|apaw|papasok|pasok|bahay|harong|balay)\b",
+        text_lower,
+    )) and bool(re.search(r"\b(baha|kanal|estero|tubig)\b", text_lower))
+    # An angry neighbor cutting a private drop wire is a dispute, not a public-works job.
+    has_private_line_cut = bool(re.search(
+        r"\b(pinutol|putol|ginupit|galit)\b",
+        text_lower,
+    )) and bool(re.search(
+        r"\b(kapitbahay|kataid|katabing|katabi)\b",
+        text_lower,
+    )) and bool(re.search(r"\b(kuryente|kawad)\b", text_lower)) and not bool(re.search(
+        r"\b(streetlight|street light|poste|lubak|tulay|drainage|kanal|estero)\b",
+        text_lower,
+    ))
 
     filth_terms = excrement + sewage + odor + vector + waste
     has_filth = bool(filth_terms)
     has_biohazard = bool(excrement or sewage)
+    has_flood_safety = bool(flood) and not has_contaminated_flood
+    # A motorcycle tipping into a pothole is road damage, not a fallen tree or pole.
+    vehicle_into_defect = bool(re.search(r"\b(lubak|pothole|tulay)\b", text_lower)) and bool(
+        re.search(r"\b(matumba|tumba|sumesemplang|sesemplang|naka-motor|nagmomotor)\b", text_lower)
+    ) and not bool(re.search(
+        r"\b(kahoy|puno|poste|tree|natumba|nabuwal|bumagsak|natumbang)\b", text_lower
+    ))
+    has_fallen_hazard = bool(fallen) and not vehicle_into_defect
+    has_dangling_cable = bool(dangling) and not has_private_line_cut
+    # A clogged canal with no broken poste/streetlight is sanitation, not a civil-works job.
+    has_drainage_blockage = bool(blockage) and bool(waterway_infra) and not bool(fixture_infra)
+    has_unlit_thoroughfare = bool(re.search(UNLIT_THOROUGHFARE_PATTERN, text_lower)) and bool(
+        re.search(ROAD_PASSAGE_PATTERN, text_lower)
+    )
+    is_info_question = bool(re.search(
+        r"\b(ask ko|tanong ko|kailan|kelan|schedule|anong oras|what time|when is|when are)\b",
+        text_lower,
+    )) and not bool(re.search(
+        r"\b(kagat|nakagat|gadan|patay|bangkay|emergency|sunog|apoy)\b",
+        text_lower,
+    ))
 
     return {
         "excrement": excrement,
@@ -348,12 +468,31 @@ def build_signals(raw_text: str) -> dict:
         "has_biohazard": has_biohazard,
         "has_animal_context": bool(animal),
         "has_weapon_hazard": bool(weapons),
+        "has_gas_hazard": bool(gas),
+        "gas": gas,
+        "has_health_consequence": bool(health_consequence),
+        "health_consequence": health_consequence,
+        "has_contaminated_flood": has_contaminated_flood,
+        "has_private_line_cut": has_private_line_cut,
         "has_road_safety": has_road_safety,
+        "flood": flood,
+        "fallen": fallen,
+        "dangling": dangling,
+        "blockage": blockage,
+        "has_flood_safety": has_flood_safety,
+        "has_fallen_hazard": has_fallen_hazard,
+        "has_unlit_thoroughfare": has_unlit_thoroughfare,
+        "has_dangling_cable": has_dangling_cable,
+        "has_drainage_blockage": has_drainage_blockage,
         "has_strong_infra": bool(infra),
         "has_fixture_infra": bool(fixture_infra),
         "has_waterway_infra": bool(waterway_infra),
         "has_dark_hazard": bool(dark_hazard),
         "has_noise_disturbance": bool(noise),
+        "theft": theft,
+        "has_theft": bool(theft),
+        "has_electrical_hazard": has_electrical_hazard,
+        "is_info_question": is_info_question,
         "has_civic_inquiry": bool(civic),
         "has_cleaning_request": bool(cleaning),
         "is_sanitation": has_filth,
@@ -413,10 +552,18 @@ def calibrate_sector(raw_text: str, sector: str | None) -> tuple[str, str | None
     normalized = sector or SECTOR_GENERAL
     civic_only = is_administrative_inquiry(raw_text)
 
-    # 1. Public Safety
+    # 1. Public Safety — a weapon, a gas fire, or reckless traffic.
+    # A pothole that merely mentions a motorcycle falling in stays Infrastructure.
     if signals["has_weapon_hazard"]:
         reason = "weapon/assault hazard: " + ", ".join(signals["weapons"][:4])
         return SECTOR_SAFETY, reason
+    if signals["has_gas_hazard"]:
+        reason = "gas leak / LPG fire: " + ", ".join(signals["gas"][:4])
+        return SECTOR_SAFETY, reason
+    if signals["has_electrical_hazard"]:
+        return SECTOR_SAFETY, "sparking line or smoking transformer"
+    if signals["has_theft"]:
+        return SECTOR_SAFETY, "theft or break-in: " + ", ".join(signals["theft"][:4])
     if signals["has_road_safety"]:
         bits = (
             signals["traffic"]
@@ -427,7 +574,23 @@ def calibrate_sector(raw_text: str, sector: str | None) -> tuple[str, str | None
         reason = "road/traffic/pedestrian safety: " + ", ".join(bits[:4] or ["tanod/school zone"])
         return SECTOR_SAFETY, reason
 
-    # 2. Health & Sanitation — biohazard/vector outranks a mere kanal/estero word.
+    # A schedule question is not a carcass, a clinic emergency, or a document complaint.
+    pure_info = signals["is_info_question"] and not (
+        signals["has_filth"] or signals["has_carcass"] or signals["has_fallen_hazard"]
+        or signals["has_dangling_cable"] or signals["has_electrical_hazard"] or signals["has_theft"]
+        or signals["has_unlit_thoroughfare"] or signals["has_flood_safety"] or signals["has_weapon_hazard"]
+    )
+    if pure_info:
+        return SECTOR_GENERAL, "service information question"
+
+    # 2. Health harm that must beat an incidental "kuryente", "kanal", or "baha".
+    if signals["has_health_consequence"]:
+        reason = "health harm: " + ", ".join(signals["health_consequence"][:4])
+        return SECTOR_HEALTH, reason
+    if signals["has_contaminated_flood"]:
+        return SECTOR_HEALTH, "contaminated floodwater entering homes"
+
+    # Biohazard/vector still outranks a mere kanal/estero word.
     if signals["has_carcass"]:
         return SECTOR_HEALTH, "carcass/dead-animal sanitation"
     if signals["has_explicit_health_desk"] and not civic_only:
@@ -439,22 +602,39 @@ def calibrate_sector(raw_text: str, sector: str | None) -> tuple[str, str | None
         reason = "sanitation lexicon: " + ", ".join(signals["filth_terms"][:4])
         return SECTOR_HEALTH, reason
 
+    # Manuscript Public Safety: flooding, fallen trees or poles, dangling cables,
+    # and unlit roads. These are imminent hazards, not a repair ticket.
+    if signals["has_flood_safety"]:
+        return SECTOR_SAFETY, "flooding: " + ", ".join(signals["flood"][:4])
+    if signals["has_fallen_hazard"]:
+        return SECTOR_SAFETY, "fallen tree, pole, or debris: " + ", ".join(signals["fallen"][:4])
+    if signals["has_dangling_cable"]:
+        return SECTOR_SAFETY, "dangling cable: " + ", ".join(signals["dangling"][:4])
+    if signals["has_unlit_thoroughfare"]:
+        return SECTOR_SAFETY, "unlit thoroughfare"
+
     # 3. Peace & Order
     if signals["has_noise_disturbance"]:
         return SECTOR_PEACE, "noise/curfew disturbance: " + ", ".join(signals["noise"][:4])
     if signals["has_explicit_lupon"]:
         return SECTOR_PEACE, "explicit Lupon / patawag request"
+    if signals["has_private_line_cut"]:
+        return SECTOR_PEACE, "neighbor cut a private utility line"
 
-    # 4. Public Infrastructure — fixtures always; waterways if not a health dump.
+    # Manuscript Health: solid waste, odor, animal waste, canal cleaning,
+    # desilting, and stagnant water. A mentioned poste does not move the waste.
+    if signals["has_drainage_blockage"]:
+        return SECTOR_HEALTH, "drainage blockage / stagnant water: " + ", ".join(signals["blockage"][:4])
+    if signals["is_sanitation"]:
+        reason = "sanitation lexicon: " + ", ".join(signals["filth_terms"][:4] or signals["cleaning_request"][:4])
+        return SECTOR_HEALTH, reason
+
+    # 4. Public Infrastructure — streetlight, bridge, road, and water repairs.
     if signals["has_fixture_infra"] or signals["has_waterway_infra"]:
         if normalized != SECTOR_INFRA:
             return SECTOR_INFRA, "built-environment damage: " + ", ".join(signals["infra"][:4])
         return SECTOR_INFRA, None
 
-    # Remaining sanitation (uncollected garbage, odor) with no canal/fixture.
-    if signals["is_sanitation"]:
-        reason = "sanitation lexicon: " + ", ".join(signals["filth_terms"][:4])
-        return SECTOR_HEALTH, reason
     if signals["has_neighbor_dispute"]:
         return SECTOR_PEACE, "neighbor/boundary dispute (Lupon)"
 
@@ -470,6 +650,12 @@ def calibrate_sector(raw_text: str, sector: str | None) -> tuple[str, str | None
     if civic_only and not incident:
         bits = signals["civic"] or ["office hours / front desk"]
         return SECTOR_GENERAL, "civic document/service inquiry: " + ", ".join(bits[:4])
+    if signals["praise"] and not (
+        signals["has_filth"] or signals["grievance"] or signals["has_theft"]
+        or signals["has_weapon_hazard"] or signals["has_electrical_hazard"]
+        or signals["has_fallen_hazard"] or signals["has_noise_disturbance"]
+    ):
+        return SECTOR_GENERAL, "positive feedback"
     return normalized, None
 
 
@@ -481,7 +667,16 @@ def calibrate_sentiment(raw_text: str, sentiment: str | None) -> tuple[str, str 
     signals = build_signals(raw_text)
     current = sentiment or "Neutral"
 
-    if signals["has_filth"] or signals["has_weapon_hazard"] or signals["has_road_safety"] or (
+    if signals["is_info_question"] and not (
+        signals["has_filth"] or signals["has_weapon_hazard"] or signals["has_theft"]
+        or signals["has_electrical_hazard"] or signals["has_fallen_hazard"]
+        or signals["has_unlit_thoroughfare"] or signals["has_dangling_cable"]
+    ):
+        if current != "Neutral":
+            return "Neutral", "information question"
+        return current, None
+
+    if signals["has_filth"] or signals["has_weapon_hazard"] or signals["has_gas_hazard"] or signals["has_theft"] or signals["has_electrical_hazard"] or signals["has_road_safety"] or signals["has_flood_safety"] or signals["has_fallen_hazard"] or signals["has_dangling_cable"] or signals["has_unlit_thoroughfare"] or signals["has_drainage_blockage"] or signals["has_noise_disturbance"] or (
         signals["has_strong_infra"] and signals["has_dark_hazard"]
     ):
         if current != "Negative":
@@ -503,6 +698,13 @@ def calibrate_sentiment(raw_text: str, sentiment: str | None) -> tuple[str, str 
             return "Negative", reason
         return current, None
 
+    if signals["praise"] and not (
+        signals["grievance"] or signals["has_filth"] or signals["has_theft"] or signals["has_weapon_hazard"]
+    ):
+        if current != "Positive":
+            return "Positive", "civic praise"
+        return current, None
+
     return current, None
 
 
@@ -519,16 +721,54 @@ def calibrate_priority(
     order = {"Low": 0, "Medium": 1, "High": 2, "Urgent": 3}
     current = priority if priority in order else "Low"
 
-    if signals["has_weapon_hazard"]:
+    if signals["is_info_question"] and not (
+        signals["has_filth"] or signals["has_weapon_hazard"] or signals["has_theft"]
+        or signals["has_electrical_hazard"] or signals["has_fallen_hazard"]
+        or signals["has_unlit_thoroughfare"] or signals["has_carcass"]
+    ):
+        if current != "Low":
+            return "Low", "information question lowered to Low"
+        return current, None
+
+    if signals["has_weapon_hazard"] or signals["has_gas_hazard"] or signals["has_electrical_hazard"]:
         if order[current] < order["Urgent"]:
-            return "Urgent", "weapon/assault hazard upgraded to Urgent"
+            return "Urgent", "weapon or gas-leak hazard upgraded to Urgent"
         return current, None
 
-    if signals["has_road_safety"]:
+    low = (raw_text or "").lower()
+    missed_truck = bool(re.search(r"\b(truck|trak|koleksyon|collection)\b", low))
+    scattered_bags = bool(re.search(r"\b(supot|sako|nagkakalarat)\b", low))
+    blocked_canal = bool(re.search(r"\b(barado|nakabara|kanal|estero)\b", low))
+    if (
+        sector == "Health & Sanitation"
+        and missed_truck
+        and scattered_bags
+        and not blocked_canal
+        and not signals["has_carcass"]
+    ):
+        if current == "Urgent":
+            return "High", "missed garbage collection capped at High"
         if order[current] < order["High"]:
-            return "High", "traffic/parking/pedestrian hazard upgraded to High"
+            return "High", "missed garbage collection raised to High"
+    creek = bool(re.search(r"\b(sapa|salog|creek)\b", low))
+    breeding = bool(re.search(r"\b(ulod|namok|lamok)\b", low))
+    if (
+        current == "Urgent"
+        and sector == "Health & Sanitation"
+        and creek
+        and breeding
+        and not signals["has_carcass"]
+    ):
+        return "High", "creek breeding site capped at High"
+
+    if signals["has_theft"] or signals["has_road_safety"] or signals["has_flood_safety"] or signals["has_fallen_hazard"] or signals["has_dangling_cable"] or signals["has_unlit_thoroughfare"]:
+        if order[current] < order["High"]:
+            return "High", "theft, traffic, flood, fallen-object, dangling-cable, or unlit-road hazard upgraded to High"
         return current, None
 
+    if signals["has_health_consequence"] or signals["has_contaminated_flood"]:
+        if order[current] < order["High"]:
+            return "High", "health harm upgraded to High"
     if signals["is_sanitation"]:
         target = "High" if (signals["has_biohazard"] or signals["vector"]) else "Medium"
         if order[current] < order[target]:

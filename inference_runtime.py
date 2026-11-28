@@ -115,24 +115,41 @@ def _find_transformer_dir() -> Path | None:
 
 
 class TransformerTextClassifier:
-    def __init__(self, model, tokenizer, torch_module, device, label_name: str):
+    def __init__(self, model, tokenizer, torch_module, device, label_name: str, task: str = "sector"):
         self.model = model
         self.tokenizer = tokenizer
         self.torch = torch_module
         self.device = device
         self.label_name = label_name
+        self.task = task
+
+    def _move_to_cpu(self) -> None:
+        self.device = self.torch.device("cpu")
+        self.model.to(self.device)
+        if self.torch.cuda.is_available():
+            self.torch.cuda.empty_cache()
 
     def _probabilities(self, texts):
-        inputs = self.tokenizer(
-            list(texts),
-            truncation=True,
-            padding=True,
-            max_length=128,
-            return_tensors="pt",
-        ).to(self.device)
-        with self.torch.inference_mode():
-            logits = self.model(**inputs).logits
-            return self.torch.softmax(logits, dim=-1).cpu().numpy()
+        def _forward():
+            inputs = self.tokenizer(
+                list(texts),
+                truncation=True,
+                padding=True,
+                max_length=128,
+                return_tensors="pt",
+            ).to(self.device)
+            with self.torch.inference_mode():
+                logits = self.model(**inputs).logits
+                return self.torch.softmax(logits, dim=-1).cpu().numpy()
+
+        try:
+            return _forward()
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower() or self.device.type == "cpu":
+                raise
+            print(f"[WARN] {self.label_name} GPU out of memory; retrying on CPU", flush=True)
+            self._move_to_cpu()
+            return _forward()
 
     def predict_proba(self, texts):
         return self._probabilities(texts)
@@ -236,7 +253,7 @@ class EnsembleHeadAdapter:
             index = clf.id2label[self.task]
             labels = [index[i] for i in range(len(index))]
             return labels, clf.predict_proba_task(texts, self.task)
-        if isinstance(clf, TransformerTextClassifier) and self.task == "sector":
+        if isinstance(clf, TransformerTextClassifier) and getattr(clf, "task", "sector") == self.task:
             id2label = clf.model.config.id2label
             n_labels = int(getattr(clf.model.config, "num_labels", len(id2label)))
             labels = [
@@ -255,8 +272,12 @@ class EnsembleHeadAdapter:
         totals: list[dict[str, float]] = [dict() for _ in texts]
         votes = [0] * len(texts)
         ordered: list[str] = []
-        for _name, clf in self.members:
-            labels, probs = self._member_proba(clf, texts)
+        for name, clf in self.members:
+            try:
+                labels, probs = self._member_proba(clf, texts)
+            except Exception as exc:
+                print(f"[WARN] Ensemble vote failed for {name}: {exc}", flush=True)
+                labels, probs = None, None
             if labels is None or probs is None:
                 continue
             for lab in labels:
@@ -392,7 +413,8 @@ def _load_sequence_classifier(model_dir: Path, torch, device):
         model_dir, local_files_only=True
     ).to(device)
     model.eval()
-    return TransformerTextClassifier(model, tokenizer, torch, device, model_dir.name)
+    task = "sentiment" if model_dir.name.endswith("-sentiment") else "sector"
+    return TransformerTextClassifier(model, tokenizer, torch, device, model_dir.name, task=task)
 
 
 def _install_live_classifiers(loaded: list[tuple[str, object]]) -> None:
@@ -436,6 +458,47 @@ def _install_live_classifiers(loaded: list[tuple[str, object]]) -> None:
         priority_model = live_prio
 
 
+def _pick_device(torch):
+    requested = os.environ.get("BRGY_TRANSFORMER_DEVICE", "auto").strip().lower()
+    if requested in ("cpu",):
+        return torch.device("cpu")
+    if requested.startswith("cuda"):
+        return torch.device(requested)
+    if not torch.cuda.is_available():
+        return torch.device("cpu")
+    best_index = None
+    best_free = 0
+    for index in range(torch.cuda.device_count()):
+        try:
+            free, _total = torch.cuda.mem_get_info(index)
+        except Exception:
+            continue
+        if free > best_free:
+            best_free = free
+            best_index = index
+    # Two sequence classifiers need a few gigabytes. A nearly full card
+    # raises CUDA OOM and then every later sector vote fails.
+    if best_index is None or best_free < 6 * 1024 ** 3:
+        print(
+            f"[INFO] No GPU has 6 GiB free (best {best_free / 1024 ** 3:.1f} GiB); transformers on CPU",
+            flush=True,
+        )
+        return torch.device("cpu")
+    return torch.device(f"cuda:{best_index}")
+
+
+def _sentiment_dirs() -> list[Path]:
+    root = BASE_DIR / "hpc_transformer_models"
+    found = []
+    for name in ("mBERT-sentiment", "XLM-RoBERTa-sentiment"):
+        path = root / name
+        if (path / "config.json").is_file() and (
+            (path / "model.safetensors").is_file() or (path / "pytorch_model.bin").is_file()
+        ):
+            found.append(path)
+    return found
+
+
 def load_transformer_models() -> None:
     if not should_load_transformer():
         print("[INFO] Transformer load skipped (BRGY_LOAD_TRANSFORMER disabled)", flush=True)
@@ -450,7 +513,7 @@ def load_transformer_models() -> None:
         print(f"[WARN] Could not load local transformer model: {exc}", flush=True)
         return
 
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    device = _pick_device(torch)
     loaded: list[tuple[str, object]] = []
     for model_dir in model_dirs:
         try:
@@ -498,6 +561,36 @@ def load_transformer_models() -> None:
             flush=True,
         )
 
+    sentiment_loaded: list[tuple[str, object]] = []
+    for model_dir in _sentiment_dirs():
+        try:
+            seq_model = _load_sequence_classifier(model_dir, torch, device)
+        except Exception as exc:
+            print(f"[WARN] Could not load sentiment transformer ({model_dir.name}): {exc}", flush=True)
+            continue
+        if seq_model is None:
+            continue
+        sentiment_loaded.append((model_dir.name, seq_model))
+        print(f"[OK] Loaded transformer sentiment model from {model_dir} on {device}", flush=True)
+    if sentiment_loaded:
+        live_sent = (
+            sentiment_loaded[0][1]
+            if len(sentiment_loaded) == 1
+            else EnsembleHeadAdapter(sentiment_loaded, "sentiment")
+        )
+        with _lock:
+            sentiment_model = live_sent
+            transformer_bank.update({name: clf for name, clf in sentiment_loaded})
+        print(
+            "[OK] Live sentiment classifier is "
+            + (
+                sentiment_loaded[0][0]
+                if len(sentiment_loaded) == 1
+                else "probability ensemble of " + ", ".join(name for name, _ in sentiment_loaded)
+            ),
+            flush=True,
+        )
+
 
 def raw_model_votes(text: str) -> list[dict]:
     """Raw mBERT / XLM-R / TF-IDF votes for the same complaint (no hybrid rules)."""
@@ -541,11 +634,14 @@ def raw_model_votes(text: str) -> list[dict]:
                     )
                 )
                 continue
-            sector = str(clf.predict([text])[0])
-            sector_p = None
+            label = str(clf.predict([text])[0])
+            label_p = None
             if hasattr(clf, "predict_proba"):
-                sector_p = float(max(clf.predict_proba([text])[0]))
-            votes.append(_pack(name, sector=sector, sector_p=sector_p))
+                label_p = float(max(clf.predict_proba([text])[0]))
+            if getattr(clf, "task", "sector") == "sentiment":
+                votes.append(_pack(name, sentiment=label, sent_p=label_p))
+            else:
+                votes.append(_pack(name, sector=label, sector_p=label_p))
         except Exception as exc:
             print(f"[WARN] Raw vote failed for {name}: {exc}", flush=True)
 

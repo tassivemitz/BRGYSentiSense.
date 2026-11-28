@@ -1,0 +1,423 @@
+{
+  "device": "cuda:0",
+  "split": {
+    "corpus_rows": 160625,
+    "fit_rows": 59476,
+    "validation_rows": 5430,
+    "least_similar_test_rows": 5430,
+    "unseen_offense_fit_rows": 3385,
+    "unseen_offense_validation_rows": 375,
+    "unseen_offense_test_rows": 480,
+    "unseen_offense_titles": [
+      "Abandonment of a Person in Danger and Abandonment of One's Own Victim",
+      "Alarms and Scandals",
+      "Damage to Public Infrastructure and Utility Facilities",
+      "Improper Waste Disposal and Drainage Contamination",
+      "Inducing a Minor to Abandon His/Her Home",
+      "Other Deceits",
+      "Other Forms of Trespass",
+      "Prohibition of Combination of Labor through Violence or Threats",
+      "Responsibility of Participants in a Duel",
+      "Simple Seduction",
+      "Swindling a Minor",
+      "Threatening to Publish and Offer to Prevent Publication for Compensation"
+    ],
+    "families_shared_by_fit_and_test": 0
+  },
+  "least_similar_wording_is_not_unseen_offense": "The TF-IDF sector accuracy 0.9265 and macro F1 0.9192 score a different wording of an offense title that still appears in training. The unseen-offense block below is the only score on titles withheld from that training run.",
+  "dataset_validation": {
+    "label_source": "Synthetic summons labeled from the sector folder and the governance lexicon. The 160,625 rows were not independently labeled by three annotators.",
+    "split_check": "Scenario families do not cross the fit, validation, and least-similar test sets. A row-wise split leaked near-copy wording into the test set, so that split is not used.",
+    "human_review": "One barangay official from Pili reviewed contextual plausibility. Cohen's kappa is not reported because a second and third annotator did not rate the corpus."
+  },
+  "llama3": {
+    "trained_in_this_notebook": false,
+    "role": "Local Llama 3 in rag_service.py drafts administrative steps from ordinances retrieved by ChromaDB. It is not the sentiment or sector classifier.",
+    "tagalog_and_bikol": "Tagalog steps are an English Llama 3 draft translated by NLLB-200. Bikol-Naga steps are requested from Llama 3 directly. English is the model's primary pretraining language (Touvron et al., 2023). Adoptante et al. (2025) report that open models answer English and code-switched Filipino-English queries more reliably than pure Filipino queries; that paper's measured models are Mistral and SeaLLM."
+  },
+  "training_hyperparameters_for_new_runs": {
+    "epochs": 2,
+    "learning_rate": 2e-05,
+    "weight_decay": 0.01,
+    "train_batch_size": 16,
+    "eval_batch_size": 64,
+    "max_length": 128,
+    "fp16": true,
+    "optimizer": "AdamW",
+    "best_model_metric": "validation macro F1",
+    "sentiment_loss": "class-weighted cross-entropy because Negative dominates the corpus"
+  },
+  "sector_before_and_after": {
+    "mBERT": {
+      "test": "least-similar wording, 5430 complaints, five sectors",
+      "before_fine_tuning": {
+        "accuracy": 0.2996,
+        "macro_precision": 0.1266,
+        "macro_recall": 0.2004,
+        "macro_f1": 0.0934,
+        "per_class": {
+          "Health & Sanitation": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 915
+          },
+          "Others / General": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 1036
+          },
+          "Peace & Order": {
+            "precision": 0.3333,
+            "recall": 0.0031,
+            "f1": 0.0062,
+            "support": 1282
+          },
+          "Public Infrastructure": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 572
+          },
+          "Public Safety": {
+            "precision": 0.2996,
+            "recall": 0.9988,
+            "f1": 0.4609,
+            "support": 1625
+          }
+        }
+      },
+      "after_fine_tuning": {
+        "accuracy": 0.9291,
+        "macro_precision": 0.9236,
+        "macro_recall": 0.9253,
+        "macro_f1": 0.9241,
+        "per_class": {
+          "Health & Sanitation": {
+            "precision": 0.9847,
+            "recall": 0.9847,
+            "f1": 0.9847,
+            "support": 915
+          },
+          "Others / General": {
+            "precision": 0.8649,
+            "recall": 0.9392,
+            "f1": 0.9005,
+            "support": 1036
+          },
+          "Peace & Order": {
+            "precision": 0.9495,
+            "recall": 0.9243,
+            "f1": 0.9368,
+            "support": 1282
+          },
+          "Public Infrastructure": {
+            "precision": 0.8721,
+            "recall": 0.8584,
+            "f1": 0.8652,
+            "support": 572
+          },
+          "Public Safety": {
+            "precision": 0.9468,
+            "recall": 0.92,
+            "f1": 0.9332,
+            "support": 1625
+          }
+        }
+      }
+    },
+    "XLM-RoBERTa": {
+      "test": "least-similar wording, 5430 complaints, five sectors",
+      "before_fine_tuning": {
+        "accuracy": 0.2993,
+        "macro_precision": 0.0599,
+        "macro_recall": 0.2,
+        "macro_f1": 0.0921,
+        "per_class": {
+          "Health & Sanitation": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 915
+          },
+          "Others / General": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 1036
+          },
+          "Peace & Order": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 1282
+          },
+          "Public Infrastructure": {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "support": 572
+          },
+          "Public Safety": {
+            "precision": 0.2993,
+            "recall": 1.0,
+            "f1": 0.4607,
+            "support": 1625
+          }
+        }
+      },
+      "after_fine_tuning": {
+        "accuracy": 0.9254,
+        "macro_precision": 0.9218,
+        "macro_recall": 0.9194,
+        "macro_f1": 0.92,
+        "per_class": {
+          "Health & Sanitation": {
+            "precision": 0.9978,
+            "recall": 0.9847,
+            "f1": 0.9912,
+            "support": 915
+          },
+          "Others / General": {
+            "precision": 0.8574,
+            "recall": 0.9459,
+            "f1": 0.8995,
+            "support": 1036
+          },
+          "Peace & Order": {
+            "precision": 0.948,
+            "recall": 0.9103,
+            "f1": 0.9288,
+            "support": 1282
+          },
+          "Public Infrastructure": {
+            "precision": 0.8718,
+            "recall": 0.8322,
+            "f1": 0.8515,
+            "support": 572
+          },
+          "Public Safety": {
+            "precision": 0.934,
+            "recall": 0.9237,
+            "f1": 0.9288,
+            "support": 1625
+          }
+        }
+      }
+    }
+  },
+  "unseen_offense": {
+    "models": {
+      "TF-IDF + Logistic Regression": {
+        "accuracy": 0.6979,
+        "macro_precision": 0.7689,
+        "macro_recall": 0.7625,
+        "macro_f1": 0.7284,
+        "per_class": {
+          "Health & Sanitation": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 40
+          },
+          "Others / General": {
+            "precision": 0.5639,
+            "recall": 0.9375,
+            "f1": 0.7042,
+            "support": 160
+          },
+          "Peace & Order": {
+            "precision": 0.4444,
+            "recall": 0.0667,
+            "f1": 0.1159,
+            "support": 120
+          },
+          "Public Infrastructure": {
+            "precision": 1.0,
+            "recall": 1.0,
+            "f1": 1.0,
+            "support": 40
+          },
+          "Public Safety": {
+            "precision": 0.8362,
+            "recall": 0.8083,
+            "f1": 0.822,
+            "support": 120
+          }
+        }
+      },
+      "mBERT": {
+        "accuracy": 0.7271,
+        "macro_precision": 0.779,
+        "macro_recall": 0.7242,
+        "macro_f1": 0.7072,
+        "per_class": {
+          "Health & Sanitation": {
+            "precision": 1.0,
+            "recall": 0.475,
+            "f1": 0.6441,
+            "support": 40
+          },
+          "Others / General": {
+            "precision": 0.7784,
+            "recall": 0.8125,
+            "f1": 0.7951,
+            "support": 160
+          },
+          "Peace & Order": {
+            "precision": 0.7966,
+            "recall": 0.3917,
+            "f1": 0.5251,
+            "support": 120
+          },
+          "Public Infrastructure": {
+            "precision": 0.678,
+            "recall": 1.0,
+            "f1": 0.8081,
+            "support": 40
+          },
+          "Public Safety": {
+            "precision": 0.642,
+            "recall": 0.9417,
+            "f1": 0.7635,
+            "support": 120
+          }
+        }
+      },
+      "XLM-RoBERTa": {
+        "accuracy": 0.7042,
+        "macro_precision": 0.698,
+        "macro_recall": 0.6804,
+        "macro_f1": 0.6818,
+        "per_class": {
+          "Health & Sanitation": {
+            "precision": 0.6047,
+            "recall": 0.65,
+            "f1": 0.6265,
+            "support": 40
+          },
+          "Others / General": {
+            "precision": 0.8655,
+            "recall": 0.6438,
+            "f1": 0.7384,
+            "support": 160
+          },
+          "Peace & Order": {
+            "precision": 0.5414,
+            "recall": 0.7083,
+            "f1": 0.6137,
+            "support": 120
+          },
+          "Public Infrastructure": {
+            "precision": 0.6875,
+            "recall": 0.55,
+            "f1": 0.6111,
+            "support": 40
+          },
+          "Public Safety": {
+            "precision": 0.7907,
+            "recall": 0.85,
+            "f1": 0.8193,
+            "support": 120
+          }
+        }
+      }
+    }
+  },
+  "sentiment_transformers": {
+    "test": "same 5430 least-similar complaints",
+    "class_weight": {
+      "Negative": 0.3403,
+      "Neutral": 29.502,
+      "Positive": 36.5107
+    },
+    "models": {
+      "mBERT": {
+        "accuracy": 0.9982,
+        "macro_precision": 0.9693,
+        "macro_recall": 0.8795,
+        "macro_f1": 0.9161,
+        "per_class": {
+          "Negative": {
+            "precision": 0.9989,
+            "recall": 1.0,
+            "f1": 0.9994,
+            "support": 5363
+          },
+          "Neutral": {
+            "precision": 1.0,
+            "recall": 0.7083,
+            "f1": 0.8293,
+            "support": 24
+          },
+          "Positive": {
+            "precision": 0.9091,
+            "recall": 0.9302,
+            "f1": 0.9195,
+            "support": 43
+          }
+        }
+      },
+      "XLM-RoBERTa": {
+        "accuracy": 0.9987,
+        "macro_precision": 0.935,
+        "macro_recall": 0.9443,
+        "macro_f1": 0.9381,
+        "per_class": {
+          "Negative": {
+            "precision": 1.0,
+            "recall": 0.9994,
+            "f1": 0.9997,
+            "support": 5363
+          },
+          "Neutral": {
+            "precision": 0.9091,
+            "recall": 0.8333,
+            "f1": 0.8696,
+            "support": 24
+          },
+          "Positive": {
+            "precision": 0.8958,
+            "recall": 1.0,
+            "f1": 0.9451,
+            "support": 43
+          }
+        },
+        "note": "Retrained in fp32 with class weights capped at 8."
+      }
+    },
+    "xlm_retrain": {
+      "fp16": false,
+      "epochs": 3,
+      "class_weight_cap": 8,
+      "result": {
+        "accuracy": 0.9987,
+        "macro_precision": 0.935,
+        "macro_recall": 0.9443,
+        "macro_f1": 0.9381,
+        "per_class": {
+          "Negative": {
+            "precision": 1.0,
+            "recall": 0.9994,
+            "f1": 0.9997,
+            "support": 5363
+          },
+          "Neutral": {
+            "precision": 0.9091,
+            "recall": 0.8333,
+            "f1": 0.8696,
+            "support": 24
+          },
+          "Positive": {
+            "precision": 0.8958,
+            "recall": 1.0,
+            "f1": 0.9451,
+            "support": 43
+          }
+        },
+        "note": "Retrained in fp32 with class weights capped at 8."
+      }
+    }
+  }
+}

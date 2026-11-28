@@ -21,3 +21,7 @@ repomix-output.xml
 ui_preferences.json
 sector_training_dataset/
 *.pdf
+*.before*
+extracted_pdf_dataset.csv.*
+*.csv.*
+*.before_*

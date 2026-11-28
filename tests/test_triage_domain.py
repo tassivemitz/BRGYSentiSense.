@@ -78,22 +78,22 @@ def main() -> int:
     check("dengue.sentiment", d["sentiment"], "Negative")
     check("dengue.priority raised", d["priority"] in ("High", "Urgent"), True)
 
-    # 2. Streetlight / drainage complaints stay Public Infrastructure.
+    # 2. A dark road is an unlit thoroughfare: Public Safety, not a repair ticket.
     streetlight = (
         "Pundido an bote kan streetlight sa tinampo, madulomon asin "
         "delikado sa banggi."
     )
     s = calibrate_triage(streetlight, SECTOR_INFRA, "Negative", "Urgent")
-    check("streetlight.sector unchanged", s["sector"], SECTOR_INFRA)
-    check("streetlight.priority unchanged", s["priority"], "Urgent")
+    check("unlit road is Safety", s["sector"], SECTOR_SAFETY)
+    check("unlit road priority stays Urgent", s["priority"], "Urgent")
 
-    # 3. Clogged estero + garbage + broken poste keeps Infrastructure routing.
+    # 3. Uncollected garbage and a dirty estero stay Health even if a poste is also down.
     estero = (
         "Dae na naililimpyo an estero saamo. Puro basura na, nakakaabot na "
         "saamong harong an baho. Pundido man an poste!"
     )
     e = calibrate_triage(estero, SECTOR_INFRA, "Negative", "Medium")
-    check("estero.sector unchanged (has infra)", e["sector"], SECTOR_INFRA)
+    check("estero waste is Health", e["sector"], SECTOR_HEALTH)
 
     # 4. KP Form 7 unpaid-debt dispute: sentiment flipped to Negative, sector kept.
     kp7 = (
@@ -185,11 +185,11 @@ def main() -> int:
         "na kan maitim at mabahong tubig."
     )
     dr = calibrate_triage(drainage, SECTOR_INFRA, "Negative", "High")
-    check("drainage.sector unchanged", dr["sector"], SECTOR_INFRA)
+    check("drainage blockage is Health", dr["sector"], SECTOR_HEALTH)
     dr_wrong = calibrate_triage(drainage, "Others / General", "Neutral", "Low")
-    check("drainage.sector forced from Others", dr_wrong["sector"], SECTOR_INFRA)
+    check("drainage blockage from Others is Health", dr_wrong["sector"], SECTOR_HEALTH)
 
-    # 14. Screenshot: Zone 5 streetlight must not fall to Admin / Others / Neutral.
+    # 14. A road that has gone dark is Public Safety, not an admin or repair label.
     zone_light = (
         "Mag-iirom na naman ang dalan sa Zone 5 dahil naputol ang poste kan streetlight "
         "at pirang linggo nang guba. Madipisil at peligroso para sa mga nag-uuli ki banggi."
@@ -198,7 +198,7 @@ def main() -> int:
     check("zone_light.pii keeps poste", "poste" in scrubbed.lower(), True)
     check("zone_light.pii keeps streetlight", "streetlight" in scrubbed.lower(), True)
     zl = calibrate_triage(scrubbed, "Others / General", "Neutral", "Medium")
-    check("zone_light.sector", zl["sector"], SECTOR_INFRA)
+    check("zone_light.sector", zl["sector"], SECTOR_SAFETY)
     check("zone_light.sentiment", zl["sentiment"], "Negative")
     check("zone_light.priority at least High", zl["priority"] in ("High", "Urgent"), True)
 
@@ -237,10 +237,10 @@ def main() -> int:
           calibrate_triage(street_videoke, SECTOR_HEALTH, "Neutral", "Low")["sector"],
           SECTOR_PEACE)
 
-    # Infra still wins when the model dumps streetlight into Health or Safety.
-    check("streetlight from Health", calibrate_triage(zone_light, SECTOR_HEALTH, "Neutral", "Low")["sector"], SECTOR_INFRA)
-    check("streetlight from Safety", calibrate_triage(zone_light, SECTOR_SAFETY, "Neutral", "Low")["sector"], SECTOR_INFRA)
-    check("streetlight from Peace", calibrate_triage(zone_light, SECTOR_PEACE, "Neutral", "Low")["sector"], SECTOR_INFRA)
+    # An unlit road stays Safety even if the model picked another desk.
+    check("unlit road from Health", calibrate_triage(zone_light, SECTOR_HEALTH, "Neutral", "Low")["sector"], SECTOR_SAFETY)
+    check("unlit road from Infra", calibrate_triage(zone_light, SECTOR_INFRA, "Neutral", "Low")["sector"], SECTOR_SAFETY)
+    check("unlit road from Peace", calibrate_triage(zone_light, SECTOR_PEACE, "Neutral", "Low")["sector"], SECTOR_SAFETY)
 
     # Others / General: civic docs stay admin; weeks of darkness are not Sunday hours.
     check("clearance stays Admin from Infra",
@@ -249,6 +249,186 @@ def main() -> int:
     check("pirang linggo is not civic", is_administrative_inquiry(zone_light), False)
     check("office Sunday is civic", is_administrative_inquiry("Bukas po ba ang opisina sa linggo?"), True)
     check("praise stays Others", calibrate_triage(praise, SECTOR_GENERAL, "Positive", "Low")["sector"], SECTOR_GENERAL)
+
+    # Guardrails must not steal a correct sector when the cue word is incidental.
+    dirty_flood = (
+        "Umapaw ang maruming baha mula sa baradong kanal papasok sa mga bahay "
+        "sa Sitio Riverside, Dayangdang."
+    )
+    check(
+        "dirty flood stays Health",
+        calibrate_triage(dirty_flood, SECTOR_INFRA, "Neutral", "Low")["sector"],
+        SECTOR_HEALTH,
+    )
+    clinic_outage = (
+        "Walang kuryente ang barangay clinic kaya nasira ang mga bakuna at gamot sa Calauag."
+    )
+    check(
+        "spoiled vaccines stay Health",
+        calibrate_triage(clinic_outage, SECTOR_INFRA, "Neutral", "Low")["sector"],
+        SECTOR_HEALTH,
+    )
+    pothole = (
+        "Lumalalim na lubak at basag na semento sa kalsada ng Purok 1, Pacol, "
+        "madalas may sumesemplang na nagmomotor."
+    )
+    check(
+        "pothole stays Infrastructure",
+        calibrate_triage(pothole, SECTOR_INFRA, "Negative", "High")["sector"],
+        SECTOR_INFRA,
+    )
+    deep_pothole = (
+        "Hararom na maray an lubak sa may tulay, haros matumba na an mga naka-motor "
+        "pag nag-uuran ta dai nahihiling."
+    )
+    check(
+        "deep pothole stays Infrastructure",
+        calibrate_triage(deep_pothole, SECTOR_SAFETY, "Negative", "Urgent")["sector"],
+        SECTOR_INFRA,
+    )
+    gas_leak = (
+        "Nagliliyab na tangke ng LPG at may amoy ng tumatagas na gas "
+        "sa residential compound sa Zone 4, Igualdad."
+    )
+    gas_fixed = calibrate_triage(gas_leak, SECTOR_HEALTH, "Neutral", "Low")
+    check("LPG fire stays Safety", gas_fixed["sector"], SECTOR_SAFETY)
+    check("LPG fire is Urgent", gas_fixed["priority"], "Urgent")
+    cut_wire = (
+        "Pinutol ng galit na kapitbahay ang kawad ng kuryente ng katabing bahay "
+        "sa Zone 4, Liboton."
+    )
+    check(
+        "neighbor cut wire stays Peace",
+        calibrate_triage(cut_wire, SECTOR_INFRA, "Neutral", "Low")["sector"],
+        SECTOR_PEACE,
+    )
+    brawl = (
+        "Naka-inom asin nagrarambulan an mga soltero sa plaza, "
+        "nagbabaratilyahan nin botelya asin nagkakagulo."
+    )
+    check(
+        "brawl without a weapon stays Peace",
+        calibrate_triage(brawl, SECTOR_SAFETY, "Negative", "Medium")["sector"],
+        SECTOR_PEACE,
+    )
+
+    # Chapter 3: flooding, fallen trees, and dangling cables are Public Safety.
+    flood = calibrate_triage(
+        "Bumaha sa Zone 3, abot tuhod na an tubig sa kalsada, delikado na an mga aki.",
+        SECTOR_INFRA,
+        "Neutral",
+        "Low",
+    )
+    check("plain flood is Safety", flood["sector"], SECTOR_SAFETY)
+    check("plain flood is at least High", flood["priority"] in ("High", "Urgent"), True)
+    fallen = calibrate_triage(
+        "Natumba an dakulang puno sa may tinampo pagkatapos kan bagyo.",
+        SECTOR_INFRA,
+        "Neutral",
+        "Low",
+    )
+    check("fallen tree is Safety", fallen["sector"], SECTOR_SAFETY)
+    fallen_post = calibrate_triage(
+        "may bumagsak na poste dito malapit sa tulay pwede paki-aksyonan?",
+        SECTOR_SAFETY,
+        "Negative",
+        "High",
+    )
+    check("fallen poste is Safety", fallen_post["sector"], SECTOR_SAFETY)
+    cable = calibrate_triage(
+        "May nakalawit na kable sa poste sa harap kan tindahan, delikado sa mga tawo.",
+        SECTOR_INFRA,
+        "Neutral",
+        "Low",
+    )
+    check("dangling cable is Safety", cable["sector"], SECTOR_SAFETY)
+
+    # Manuscript desks that must stay on the named sector.
+    check(
+        "streetlight repair is Infrastructure",
+        calibrate_triage(
+            "Pakiayos ang sirang streetlight sa harap ng bahay sa Zone 2.",
+            SECTOR_SAFETY, "Negative", "Medium",
+        )["sector"],
+        SECTOR_INFRA,
+    )
+    check(
+        "bridge repair is Infrastructure",
+        calibrate_triage(
+            "Sira ang tulay papunta sa purok, kailangan ng repair bago lumuwag.",
+            SECTOR_SAFETY, "Negative", "Medium",
+        )["sector"],
+        SECTOR_INFRA,
+    )
+    check(
+        "water connection is Infrastructure",
+        calibrate_triage(
+            "Walang tubig na naman, sira ang koneksyon namin sa Primewater.",
+            SECTOR_HEALTH, "Negative", "Medium",
+        )["sector"],
+        SECTOR_INFRA,
+    )
+    check(
+        "drainage construction is Infrastructure",
+        calibrate_triage(
+            "Itatayo ang bagong drainage sa kalsada ng Purok 3, civil works na ito.",
+            SECTOR_HEALTH, "Neutral", "Low",
+        )["sector"],
+        SECTOR_INFRA,
+    )
+    check(
+        "canal desilting is Health",
+        calibrate_triage(
+            "Kailangan i-desilt ang kanal, stagnant na ang tubig at mabaho.",
+            SECTOR_INFRA, "Neutral", "Low",
+        )["sector"],
+        SECTOR_HEALTH,
+    )
+    check(
+        "health center service is Health",
+        calibrate_triage(
+            "Pupunta po ako sa health center para magpabakuna ang anak ko.",
+            SECTOR_GENERAL, "Neutral", "Low",
+        )["sector"],
+        SECTOR_HEALTH,
+    )
+    check(
+        "boundary dispute is Peace",
+        calibrate_triage(
+            "Umaabot na sa bakod namin ang lote ng kapitbahay, gusto ko ng patawag.",
+            SECTOR_INFRA, "Negative", "Low",
+        )["sector"],
+        SECTOR_PEACE,
+    )
+
+    print()
+    print("=" * 78)
+    print("LIVE COMPLAINTS — sector must match the incident, not a nearby noun")
+    print("=" * 78)
+
+    live = [
+        ("garbage bags Bikol", "Duwang semana na dai naaagi ang truck, nagkakalarat na an mga supot sa kanto tapos kinakalkal pa kan mga ayam.", SECTOR_HEALTH, "Negative"),
+        ("market sacks", "Tambak na yung mga sako sa gilid ng palengke, nilalangaw na nang husto at nakakasulasok na pag dumaan ka.", SECTOR_HEALTH, "Negative"),
+        ("rotting waste", "Uncovered piles of rotting food waste have been left outside the market stalls for days, attracting rats and flies.", SECTOR_HEALTH, "Negative"),
+        ("pitch black lamps", "None of the lamps along the main feeder road have been working for a month, leaving the entire stretch pitch black at night.", SECTOR_SAFETY, "Negative"),
+        ("waiting shed fight", "May mga tambay na nag-iirinumang sa may waiting shed tapos nag-aaraway na naman, nakakatakot mag-agi.", SECTOR_PEACE, "Negative"),
+        ("store break-in", "Pinasok na naman yung tindahan ni Aling Nena kagabi, sira yung kandado at limas lahat ng paninda.", SECTOR_SAFETY, "Negative"),
+        ("stone throwing", "Halos gabi-gabi na lang may nagbabatuhan sa looban, at nagsisigawan sa daan, pati mga nakaparadang motor nadadamay.", SECTOR_PEACE, "Negative"),
+        ("intoxicated gates", "A group of intoxicated men has been shouting and banging on gates along 4th Street past midnight.", SECTOR_PEACE, "Negative"),
+        ("stolen mirrors", "Two motorcycles parked outside the apartment complex had their side mirrors and batteries stolen early this morning.", SECTOR_SAFETY, "Negative"),
+        ("weak wall", "Maluyahon na an pundasyon kan lumang pader sa likod kan eskwelahan, baka biglang matumba pag nagbagyo.", SECTOR_SAFETY, "Negative"),
+        ("sparking transformer", "Nag-aaso na an transformer sa may kanto tapos may nagkikirislap na kuryente pag naghahangin nin makusog.", SECTOR_SAFETY, "Negative"),
+        ("thanks", "Maraming salamat po sa mabilis na pag-release ng ayuda para sa mga senior citizen namin dito", SECTOR_GENERAL, "Positive"),
+        ("rabies schedule", "Ask ko lang po kung kailan ang schedule ng libreng anti-rabies vaccination para sa mga alagang aso.", SECTOR_GENERAL, "Neutral"),
+    ]
+    for name, text, sector, sentiment in live:
+        fixed = calibrate_triage(text, SECTOR_INFRA, "Positive", "Low")
+        check(name + ".sector", fixed["sector"], sector)
+        check(name + ".sentiment", fixed["sentiment"], sentiment)
+        if name == "rabies schedule":
+            check(name + ".priority", fixed["priority"], "Low")
+        if name == "pitch black lamps":
+            check(name + ".priority at least High", fixed["priority"] in ("High", "Urgent"), True)
 
     print()
     if failures:
