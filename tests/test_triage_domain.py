@@ -87,13 +87,13 @@ def main() -> int:
     check("unlit road is Safety", s["sector"], SECTOR_SAFETY)
     check("unlit road priority stays Urgent", s["priority"], "Urgent")
 
-    # 3. Uncollected garbage and a dirty estero stay Health even if a poste is also down.
+    # 3. A broken poste stays Infrastructure even when the same report mentions garbage.
     estero = (
         "Dae na naililimpyo an estero saamo. Puro basura na, nakakaabot na "
         "saamong harong an baho. Pundido man an poste!"
     )
-    e = calibrate_triage(estero, SECTOR_INFRA, "Negative", "Medium")
-    check("estero waste is Health", e["sector"], SECTOR_HEALTH)
+    e = calibrate_triage(estero, SECTOR_HEALTH, "Negative", "Medium")
+    check("broken poste stays Infrastructure", e["sector"], SECTOR_INFRA)
 
     # 4. KP Form 7 unpaid-debt dispute: sentiment flipped to Negative, sector kept.
     kp7 = (
@@ -429,6 +429,41 @@ def main() -> int:
             check(name + ".priority", fixed["priority"], "Low")
         if name == "pitch black lamps":
             check(name + ".priority at least High", fixed["priority"] in ("High", "Urgent"), True)
+
+    print()
+    print("=" * 78)
+    print("AFFIX AND LABEL EDGES")
+    print("=" * 78)
+    selling = calibrate_triage(
+        "Nagtitinda siya ng magazine sa barangay tuwing hapon.",
+        "Not a sector",
+        "Neutral",
+        "Low",
+    )
+    check("short stem does not fire inside nagtitinda", selling["sector"], SECTOR_GENERAL)
+    health_alias = calibrate_triage("Walang ibang detalye.", "Health", "Neutral", "Low")
+    check("Health alias becomes official sector", health_alias["sector"], SECTOR_HEALTH)
+    bikol_dirt = calibrate_triage(
+        "Mabataon na po si udo kang orig kaining kataid mi po.",
+        "Peace & Order",
+        "Positive",
+        "Low",
+    )
+    check("pig waste overrides Peace", bikol_dirt["sector"], SECTOR_HEALTH)
+    unlit = calibrate_triage(
+        "Madulom an tinampo ta pundido an streetlight.",
+        "Public Infrastructure",
+        "Neutral",
+        "Low",
+    )
+    check("unlit road overrides Infrastructure", unlit["sector"], SECTOR_SAFETY)
+    clearance = calibrate_triage(
+        "Ano po ang requirements para sa barangay clearance?",
+        "Health & Sanitation",
+        "Negative",
+        "High",
+    )
+    check("clearance overrides Health", clearance["sector"], SECTOR_GENERAL)
 
     print()
     if failures:

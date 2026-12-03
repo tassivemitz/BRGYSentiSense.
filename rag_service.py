@@ -390,7 +390,8 @@ def generate_kp_form_7(
 
     complainant = complainant_id if complainant_id else "Resident_XXXX"
     respondent = "Respondent (Kapitbahay / Inirereklamo)"
-    c_code = case_code if case_code else "KP-2026-001"
+    year = datetime.now().year
+    c_code = case_code if case_code else f"KP-{year}-001"
     notice_timeline = "Within 3 to 5 working days upon receipt of KP Form No. 9 Summons"
     hearing_window = "1st Conciliation Hearing before Punong Barangay within 15 days (RA 7160 Sec. 410)"
 
@@ -431,7 +432,7 @@ DAHIL DITO, ako/kami ay magalang na humihiling sa Lupon Tagapamayapa na:
 2. Mag-isyu ng Patawag (KP Form No. 9 Summons) sa Ipinagsusumbong sa loob ng 3 hanggang 5 araw na may pasok.
 3. Magtakda ng pormal na pagdinig upang maisaayos nang mapayapa ang aming alitan.
 
-Nilagdaan ngayong ika-____ araw ng ______________, 2026.
+Nilagdaan ngayong ika-____ araw ng ______________, {year}.
 
 
 _________________________________________
@@ -460,8 +461,8 @@ Tanggapan ng Punong Barangay / Lupon Tagapamayapa
 _STOP = {
     "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "by", "is", "are",
     "be", "this", "that", "from", "at", "as", "it", "po", "na", "sa", "ang", "ng", "mga",
-    "si", "ni", "kay", "ko", "mo", "ko", "mi", "ninyo", "an", "nin", "kan", "kaining",
-    "ining", "garo", "ta", "ma", "ini", "ning", "may", "yung", "ung", "mga", "ay", "kung",
+    "si", "ni", "kay", "ko", "mo", "mi", "ninyo", "an", "nin", "kan", "kaining",
+    "ining", "garo", "ta", "ma", "ini", "ning", "may", "yung", "ung", "ay", "kung",
 }
 
 _GLOSS = {
@@ -492,7 +493,6 @@ _GLOSS = {
     "patawag": ["summons", "lupon", "kp"],
     "alitan": ["dispute", "peace"],
     "baril": ["weapon", "safety"],
-    "cause": ["cause", "health"],
     "poste": ["pole", "streetlight", "light"],
     "kawad": ["wire", "cable", "line"],
     "kable": ["cable", "wire"],
@@ -740,10 +740,12 @@ def _load_nllb():
             return _nllb_bundle
         from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(_NLLB_NAME)
+        # Stay on CPU. The live demo already holds the sector models and Llama 3.
         model = AutoModelForSeq2SeqLM.from_pretrained(_NLLB_NAME)
+        model.to("cpu")
         model.eval()
         _nllb_bundle = (tokenizer, model)
-        print("[OK] NLLB-200 ready for Tagalog", flush=True)
+        print("[OK] NLLB-200 ready for Tagalog on CPU", flush=True)
         return _nllb_bundle
 
 
@@ -759,17 +761,25 @@ def translate_steps(steps: list[str], language: str) -> list[str]:
     code = _NLLB_TARGET.get(language)
     if not code:
         return steps
-    tokenizer, model = _load_nllb()
-    bos = tokenizer.convert_tokens_to_ids(code)
-    if bos == tokenizer.unk_token_id:
-        raise ValueError(f"{code} is not a trained NLLB language")
+    try:
+        tokenizer, model = _load_nllb()
+        bos = tokenizer.convert_tokens_to_ids(code)
+        if bos == tokenizer.unk_token_id:
+            raise ValueError(f"{code} is not a trained NLLB language")
+    except Exception as exc:
+        print(f"[WARN] NLLB-200 unavailable, keeping the current steps: {exc}", flush=True)
+        return steps
     translated = []
     for step in steps:
-        tokenizer.src_lang = "eng_Latn"
-        inputs = tokenizer(step, return_tensors="pt", truncation=True, max_length=256)
-        generated = model.generate(**inputs, forced_bos_token_id=bos, max_length=128)
-        text = tokenizer.batch_decode(generated, skip_special_tokens=True)[0].strip()
-        translated.append(text or step)
+        try:
+            tokenizer.src_lang = "eng_Latn"
+            inputs = tokenizer(step, return_tensors="pt", truncation=True, max_length=256)
+            generated = model.generate(**inputs, forced_bos_token_id=bos, max_length=128)
+            text = tokenizer.batch_decode(generated, skip_special_tokens=True)[0].strip()
+            translated.append(text or step)
+        except Exception as exc:
+            print(f"[WARN] NLLB-200 step failed, keeping the English line: {exc}", flush=True)
+            translated.append(step)
     return translated
 
 
@@ -884,7 +894,7 @@ def _health_incident(text: str) -> str | None:
     if (missed_truck or rummage) and bags and not canal:
         return "collection"
     creek = _has_any(text, ("sapa", "salog", "creek"))
-    breeding = _has_any(text, ("ulod", "namok", "lamok", "namok", "rulugad", "lugad", "mosquito"))
+    breeding = _has_any(text, ("ulod", "namok", "lamok", "rulugad", "lugad", "mosquito"))
     if creek and breeding:
         return "creek"
     return None
@@ -2162,8 +2172,6 @@ def generate_action_plan(
     """
     if query_engine is not None:
         set_query_engine(query_engine)
-    sections, vectorizer, doc_matrix = get_rag_search_engine()
-    best_sec = ""
 
     # Parameter swap resilience (e.g. if called as generate_action_plan(sector, text, priority))
     known_sectors = {
@@ -2234,7 +2242,7 @@ def generate_action_plan(
             sec_matches = [s for s in sector_filtered_sections if "3. INFRASTRUCTURE" in s]
             if sec_matches:
                 best_sec = sec_matches[0]
-    elif sector == "Health & Sanitation":
+    elif not best_sec and not (pack and pack.get("ordinance")) and sector == "Health & Sanitation":
         if any(w in c_lower for w in ["ido", "idu", "ayam", "kagat", "rabies", "gadan", "patay", "bangkay", "dead", "carcass", "dog", "aso"]):
             sec_matches = [s for s in sector_filtered_sections if "7. HEALTH" in s]
             if sec_matches:
@@ -2247,7 +2255,7 @@ def generate_action_plan(
             sec_matches = [s for s in sector_filtered_sections if "6. HEALTH" in s]
             if sec_matches:
                 best_sec = sec_matches[0]
-    elif sector == "Peace & Order":
+    elif not best_sec and not (pack and pack.get("ordinance")) and sector == "Peace & Order":
         if any(w in c_lower for w in ["videoke", "karaoke", "ingay", "ribok", "karibokan", "curfew", "patugtog", "sound", "inuman"]):
             sec_matches = [s for s in sector_filtered_sections if "4. SAFETY" in s or "VIDEOKE" in s]
             if sec_matches:
@@ -2256,7 +2264,7 @@ def generate_action_plan(
             sec_matches = [s for s in sector_filtered_sections if "8. DISPUTE" in s or "9. DISPUTE" in s]
             if sec_matches:
                 best_sec = sec_matches[0]
-    elif sector == "Public Safety":
+    elif not best_sec and not (pack and pack.get("ordinance")) and sector == "Public Safety":
         # A fallen pole is a safety hazard, but the curfew ordinance is the wrong excerpt.
         if any(w in c_lower for w in ["poste", "streetlight", "bumbilya", "kuryente"]):
             sec_matches = [s for s in sections if "1. INFRASTRUCTURE" in s]
@@ -2268,13 +2276,8 @@ def generate_action_plan(
             sec_matches = [s for s in sector_filtered_sections if "5. SAFETY" in s]
         if sec_matches:
             best_sec = sec_matches[0]
-    elif sector == "Others / General":
+    elif not best_sec and not (pack and pack.get("ordinance")) and sector == "Others / General":
         sec_matches = [s for s in sector_filtered_sections if "10. GENERAL" in s]
-        if sec_matches:
-            best_sec = sec_matches[0]
-
-    if pack and pack.get("section"):
-        sec_matches = [s for s in sections if pack["section"] in s]
         if sec_matches:
             best_sec = sec_matches[0]
 

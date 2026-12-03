@@ -1,0 +1,266 @@
+[
+  {
+    "model": "mBERT",
+    "task": "sector",
+    "seed": 42,
+    "before_macro_f1": 0.09296360942287409,
+    "before_acc": 0.2948047419804742,
+    "after_macro_f1": 0.90912263326152,
+    "after_acc": 0.9119595536959554,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.8913061181351672,
+        "val_loss": 0.871623694896698
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.8950367144730398,
+        "val_loss": 0.912448525428772
+      }
+    ],
+    "neutral_recall": null
+  },
+  {
+    "model": "mBERT",
+    "task": "sector",
+    "seed": 43,
+    "before_macro_f1": 0.13138758041748408,
+    "before_acc": 0.15951882845188284,
+    "after_macro_f1": 0.9114407202295716,
+    "after_acc": 0.9119595536959554,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.8909513821469606,
+        "val_loss": 0.8068588376045227
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.8931470049568591,
+        "val_loss": 0.9330897331237793
+      }
+    ],
+    "neutral_recall": null
+  },
+  {
+    "model": "mBERT",
+    "task": "sector",
+    "seed": 44,
+    "before_macro_f1": 0.1432663855050772,
+    "before_acc": 0.22629009762900976,
+    "after_macro_f1": 0.9046930146511828,
+    "after_acc": 0.9067294281729428,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.9011159277089614,
+        "val_loss": 0.7777230739593506
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.9101451500312121,
+        "val_loss": 0.7899274230003357
+      }
+    ],
+    "neutral_recall": null
+  },
+  {
+    "model": "XLM-RoBERTa",
+    "task": "sector",
+    "seed": 42,
+    "before_macro_f1": 0.09086499595796281,
+    "before_acc": 0.2939330543933054,
+    "after_macro_f1": 0.9039050207946524,
+    "after_acc": 0.9067294281729428,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.9079753495756533,
+        "val_loss": 0.7878716588020325
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.9178520922823449,
+        "val_loss": 0.762196958065033
+      }
+    ],
+    "neutral_recall": null
+  },
+  {
+    "model": "XLM-RoBERTa",
+    "task": "sector",
+    "seed": 43,
+    "before_macro_f1": 0.09086499595796281,
+    "before_acc": 0.2939330543933054,
+    "after_macro_f1": 0.9014877901119304,
+    "after_acc": 0.9034170153417015,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.899629790839569,
+        "val_loss": 0.7898855805397034
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.8987633742760757,
+        "val_loss": 0.8752486705780029
+      }
+    ],
+    "neutral_recall": null
+  },
+  {
+    "model": "XLM-RoBERTa",
+    "task": "sector",
+    "seed": 44,
+    "before_macro_f1": 0.0637749120750293,
+    "before_acc": 0.1896792189679219,
+    "after_macro_f1": 0.9009615038385655,
+    "after_acc": 0.9062064156206415,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.8992029472140164,
+        "val_loss": 0.8049992918968201
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.9013522094380765,
+        "val_loss": 0.8447549939155579
+      }
+    ],
+    "neutral_recall": null
+  },
+  {
+    "model": "mBERT",
+    "task": "sentiment",
+    "seed": 42,
+    "before_macro_f1": 0.11487949906168389,
+    "before_acc": 0.03016039051603905,
+    "after_macro_f1": 0.9991376705683045,
+    "after_acc": 0.9998256624825662,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.9238831466553153,
+        "val_loss": 0.11655843257904053
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.9953950816852283,
+        "val_loss": 0.005911295767873526
+      }
+    ],
+    "neutral_recall": 1.0
+  },
+  {
+    "model": "mBERT",
+    "task": "sentiment",
+    "seed": 43,
+    "before_macro_f1": 0.03925771807342938,
+    "before_acc": 0.027719665271966527,
+    "after_macro_f1": 0.9981404069628854,
+    "after_acc": 0.9996513249651325,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.9980110286716705,
+        "val_loss": 0.002762421267107129
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.9990027247980958,
+        "val_loss": 0.0006578993052244186
+      }
+    ],
+    "neutral_recall": 1.0
+  },
+  {
+    "model": "mBERT",
+    "task": "sentiment",
+    "seed": 44,
+    "before_macro_f1": 0.3409270860695788,
+    "before_acc": 0.8021269177126917,
+    "after_macro_f1": 0.9981404069628854,
+    "after_acc": 0.9996513249651325,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.9980110286716705,
+        "val_loss": 0.0026014884933829308
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.9744304634040278,
+        "val_loss": 0.03769645467400551
+      }
+    ],
+    "neutral_recall": 1.0
+  },
+  {
+    "model": "XLM-RoBERTa",
+    "task": "sentiment",
+    "seed": 42,
+    "before_macro_f1": 0.32216216216216215,
+    "before_acc": 0.9351464435146444,
+    "after_macro_f1": 0.9764325001938657,
+    "after_acc": 0.9975592747559274,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.9980110286716705,
+        "val_loss": 0.003022348042577505
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.9980110286716705,
+        "val_loss": 0.0020915791392326355
+      }
+    ],
+    "neutral_recall": 0.9302325581395349
+  },
+  {
+    "model": "XLM-RoBERTa",
+    "task": "sentiment",
+    "seed": 43,
+    "before_macro_f1": 0.022461814914645103,
+    "before_acc": 0.03486750348675035,
+    "after_macro_f1": 0.9654437409968807,
+    "after_acc": 0.99581589958159,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.9980110286716705,
+        "val_loss": 0.0028027051594108343
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.9980110286716705,
+        "val_loss": 0.002591555705294013
+      }
+    ],
+    "neutral_recall": 0.9883720930232558
+  },
+  {
+    "model": "XLM-RoBERTa",
+    "task": "sentiment",
+    "seed": 44,
+    "before_macro_f1": 0.019408711351839313,
+    "before_acc": 0.0299860529986053,
+    "after_macro_f1": 0.9981404069628854,
+    "after_acc": 0.9996513249651325,
+    "epochs": [
+      {
+        "epoch": 1.0,
+        "val_macro_f1": 0.9980110286716705,
+        "val_loss": 0.0028672746848315
+      },
+      {
+        "epoch": 2.0,
+        "val_macro_f1": 0.9980110286716705,
+        "val_loss": 0.002562945242971182
+      }
+    ],
+    "neutral_recall": 1.0
+  }
+]

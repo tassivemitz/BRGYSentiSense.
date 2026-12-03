@@ -1,0 +1,8 @@
+{
+  "neutral_weight": 8.0,
+  "classes": [
+    "Negative",
+    "Neutral",
+    "Positive"
+  ]
+}
