@@ -1,10 +1,14 @@
 """Production inference loaders for TF-IDF baselines and local transformers.
 
-TF-IDF sector / sentiment / priority / language pickles load at import.
-When local mBERT and XLM-RoBERTa checkpoints exist, a background thread
-loads both multitask heads. Live routing averages their class probabilities
-(ensemble). Each model's raw vote is kept for comparison. TF-IDF remains the
-fallback if transformers are disabled or still loading.
+TF-IDF sector / sentiment / priority / language pickles load at import
+unless BRGY_AUTOLOAD=0. When local mBERT and XLM-RoBERTa checkpoints exist,
+a background thread loads both heads. Live routing averages their class
+probabilities by label name. Each model's raw vote is kept for comparison.
+TF-IDF remains the fallback if transformers are disabled or still loading.
+
+BRGY_LOAD_TRANSFORMER=0 skips the transformer thread.
+BRGY_TRANSFORMER_MODEL=all|mBERT|XLM-RoBERTa chooses the sector checkpoints.
+BRGY_TRANSFORMER_DEVICE=auto|cpu|cuda|cuda:N chooses the device.
 """
 
 from __future__ import annotations
@@ -34,6 +38,84 @@ tfidf_sector_model = None
 tfidf_sentiment_model = None
 tfidf_priority_model = None
 _lock = threading.Lock()
+_preload_started = False
+
+CANONICAL_LABELS = {
+    "sector": [
+        "Health & Sanitation",
+        "Others / General",
+        "Peace & Order",
+        "Public Infrastructure",
+        "Public Safety",
+    ],
+    "sentiment": ["Negative", "Neutral", "Positive"],
+    "priority": ["High", "Low", "Medium", "Urgent"],
+}
+
+
+def _is_oom(exc: BaseException, device) -> bool:
+    if not isinstance(exc, RuntimeError):
+        return False
+    if "out of memory" not in str(exc).lower():
+        return False
+    return getattr(device, "type", str(device)) != "cpu"
+
+
+def live_snapshot() -> dict:
+    """One consistent view of the models a live request should use together."""
+    with _lock:
+        return {
+            "sector": sector_model,
+            "sentiment": sentiment_model,
+            "priority": priority_model,
+            "name": transformer_name,
+            "language": language_model,
+            "tfidf_sector": tfidf_sector_model,
+            "tfidf_sentiment": tfidf_sentiment_model,
+            "tfidf_priority": tfidf_priority_model,
+            "bank": list(transformer_bank.items()),
+            "multitask": transformer_multitask,
+            "transformer_sector": transformer_sector_model,
+        }
+
+
+class NeutralWeightedSentiment:
+    """Apply models/sentiment_config.json the same way the notebook scores sentiment.
+
+    Evaluation multiplies the Neutral probability by NEUTRAL_W before argmax.
+    The pickled pipeline does not store that weight, so a raw .predict() call
+    would not match the reported score.
+    """
+
+    def __init__(self, pipeline, weight: float):
+        self.pipeline = pipeline
+        self.weight = float(weight)
+        self.classes_ = pipeline.classes_
+
+    def predict(self, texts):
+        proba = self.predict_proba(texts)
+        return self.classes_[proba.argmax(axis=1)]
+
+    def predict_proba(self, texts):
+        proba = self.pipeline.predict_proba(texts)
+        classes = list(self.pipeline.classes_)
+        if self.weight == 1.0 or "Neutral" not in classes:
+            return proba
+        proba = proba.copy()
+        proba[:, classes.index("Neutral")] *= self.weight
+        totals = proba.sum(axis=1, keepdims=True)
+        return proba / totals
+
+
+def _neutral_weight() -> float:
+    path = MODELS_DIR / "sentiment_config.json"
+    if not path.is_file():
+        return 1.0
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        return float(payload.get("neutral_weight", 1.0))
+    except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return 1.0
 
 
 def _load_joblib(candidates: list[str]):
@@ -56,16 +138,25 @@ def _load_joblib(candidates: list[str]):
 def load_edge_models() -> None:
     global sector_model, priority_model, sentiment_model, language_model
     global tfidf_sector_model, tfidf_sentiment_model, tfidf_priority_model
-    tfidf_sector_model = _load_joblib(["sector_classifier.pkl", "sector_clf.pkl"])
-    tfidf_priority_model = _load_joblib(["priority_classifier.pkl", "priority_clf.pkl"])
-    tfidf_sentiment_model = _load_joblib(["sentiment_clf.pkl", "sentiment_classifier.pkl"])
-    language_model = _load_joblib(["language_classifier.pkl", "lang_clf.pkl"])
-    if sector_model is None:
-        sector_model = tfidf_sector_model
-    if priority_model is None:
-        priority_model = tfidf_priority_model
-    if sentiment_model is None:
-        sentiment_model = tfidf_sentiment_model
+    loaded_sector = _load_joblib(["sector_classifier.pkl", "sector_clf.pkl"])
+    loaded_priority = _load_joblib(["priority_classifier.pkl", "priority_clf.pkl"])
+    loaded_sentiment = _load_joblib(["sentiment_clf.pkl", "sentiment_classifier.pkl"])
+    if loaded_sentiment is not None and hasattr(loaded_sentiment, "predict_proba"):
+        neutral_w = _neutral_weight()
+        loaded_sentiment = NeutralWeightedSentiment(loaded_sentiment, neutral_w)
+        print(f"[OK] TF-IDF sentiment uses neutral_weight={neutral_w}", flush=True)
+    loaded_language = _load_joblib(["language_classifier.pkl", "lang_clf.pkl"])
+    with _lock:
+        tfidf_sector_model = loaded_sector
+        tfidf_priority_model = loaded_priority
+        tfidf_sentiment_model = loaded_sentiment
+        language_model = loaded_language
+        if sector_model is None:
+            sector_model = tfidf_sector_model
+        if priority_model is None:
+            priority_model = tfidf_priority_model
+        if sentiment_model is None:
+            sentiment_model = tfidf_sentiment_model
 
 
 def _transformer_flag() -> str:
@@ -122,6 +213,7 @@ class TransformerTextClassifier:
         self.device = device
         self.label_name = label_name
         self.task = task
+        self._infer_lock = threading.RLock()
 
     def _move_to_cpu(self) -> None:
         self.device = self.torch.device("cpu")
@@ -142,14 +234,15 @@ class TransformerTextClassifier:
                 logits = self.model(**inputs).logits
                 return self.torch.softmax(logits, dim=-1).cpu().numpy()
 
-        try:
-            return _forward()
-        except RuntimeError as exc:
-            if "out of memory" not in str(exc).lower() or self.device.type == "cpu":
-                raise
-            print(f"[WARN] {self.label_name} GPU out of memory; retrying on CPU", flush=True)
-            self._move_to_cpu()
-            return _forward()
+        with self._infer_lock:
+            try:
+                return _forward()
+            except RuntimeError as exc:
+                if not _is_oom(exc, self.device):
+                    raise
+                print(f"[WARN] {self.label_name} GPU out of memory; retrying on CPU", flush=True)
+                self._move_to_cpu()
+                return _forward()
 
     def predict_proba(self, texts):
         return self._probabilities(texts)
@@ -174,30 +267,55 @@ class MultiTaskTransformerClassifier:
         self.torch = torch_module
         self.device = device
         self.label_name = label_name
+        self._infer_lock = threading.RLock()
         self.id2label = {
             task: {idx: name for name, idx in mapping.items()}
             for task, mapping in maps.items()
         }
 
+    def _move_to_cpu(self) -> None:
+        self.device = self.torch.device("cpu")
+        self.encoder.to(self.device)
+        self.heads.to(self.device)
+        if self.torch.cuda.is_available():
+            self.torch.cuda.empty_cache()
+
+    def _retry(self, forward):
+        with self._infer_lock:
+            try:
+                return forward()
+            except RuntimeError as exc:
+                if not _is_oom(exc, self.device):
+                    raise
+                print(f"[WARN] {self.label_name} GPU out of memory; retrying on CPU", flush=True)
+                self._move_to_cpu()
+                return forward()
+
     def _pooled(self, texts):
-        inputs = self.tokenizer(
-            list(texts),
-            truncation=True,
-            padding=True,
-            max_length=128,
-            return_tensors="pt",
-        ).to(self.device)
-        with self.torch.inference_mode():
-            outputs = self.encoder(**inputs)
-            if getattr(outputs, "pooler_output", None) is not None:
-                return outputs.pooler_output
-            return outputs.last_hidden_state[:, 0]
+        def _forward():
+            inputs = self.tokenizer(
+                list(texts),
+                truncation=True,
+                padding=True,
+                max_length=128,
+                return_tensors="pt",
+            ).to(self.device)
+            with self.torch.inference_mode():
+                outputs = self.encoder(**inputs)
+                if getattr(outputs, "pooler_output", None) is not None:
+                    return outputs.pooler_output
+                return outputs.last_hidden_state[:, 0]
+
+        return self._retry(_forward)
 
     def predict_proba_task(self, texts, task: str):
-        pooled = self._pooled(texts)
-        with self.torch.inference_mode():
-            logits = self.heads[task](pooled)
-            return self.torch.softmax(logits, dim=-1).cpu().numpy()
+        def _forward():
+            pooled = self._pooled(texts)
+            with self.torch.inference_mode():
+                logits = self.heads[task](pooled)
+                return self.torch.softmax(logits, dim=-1).cpu().numpy()
+
+        return self._retry(_forward)
 
     def predict_task(self, texts, task: str):
         probs = self.predict_proba_task(texts, task)
@@ -205,16 +323,18 @@ class MultiTaskTransformerClassifier:
         return [labels[int(idx)] for idx in probs.argmax(axis=-1)]
 
     def predict_one(self, text: str) -> dict:
-        texts = [text]
-        pooled = self._pooled(texts)
-        result = {}
-        with self.torch.inference_mode():
-            for task, head in self.heads.items():
-                probs = self.torch.softmax(head(pooled), dim=-1).cpu().numpy()[0]
-                idx = int(probs.argmax())
-                result[task] = self.id2label[task][idx]
-                result[f"{task}_prob"] = float(probs[idx])
-        return result
+        def _forward():
+            pooled = self._pooled([text])
+            result = {}
+            with self.torch.inference_mode():
+                for task, head in self.heads.items():
+                    probs = self.torch.softmax(head(pooled), dim=-1).cpu().numpy()[0]
+                    idx = int(probs.argmax())
+                    result[task] = self.id2label[task][idx]
+                    result[f"{task}_prob"] = float(probs[idx])
+            return result
+
+        return self._retry(_forward)
 
     def predict(self, texts):
         return self.predict_task(texts, "sector")
@@ -244,34 +364,28 @@ class EnsembleHeadAdapter:
         self.members = members
         self.task = task
         self._labels: list[str] = []
+        self._label_warned = False
 
     def _member_proba(self, clf, texts):
+        labels = _classifier_labels(clf, self.task)
+        if labels is None:
+            if hasattr(clf, "predict_proba") and self.task == "sector":
+                probs = clf.predict_proba(texts)
+                labels = [str(i) for i in range(len(probs[0]))]
+                return labels, probs
+            return None, None
         if hasattr(clf, "predict_proba_task") and hasattr(clf, "id2label"):
-            heads = getattr(clf, "heads", {self.task: True})
-            if self.task not in heads:
-                return None, None
-            index = clf.id2label[self.task]
-            labels = [index[i] for i in range(len(index))]
             return labels, clf.predict_proba_task(texts, self.task)
-        if isinstance(clf, TransformerTextClassifier) and getattr(clf, "task", "sector") == self.task:
-            id2label = clf.model.config.id2label
-            n_labels = int(getattr(clf.model.config, "num_labels", len(id2label)))
-            labels = [
-                str(id2label.get(i, id2label.get(str(i), str(i))))
-                for i in range(n_labels)
-            ]
+        if isinstance(clf, TransformerTextClassifier):
             return labels, clf.predict_proba(texts)
-        if hasattr(clf, "predict_proba") and self.task == "sector":
-            probs = clf.predict_proba(texts)
-            labels = [str(i) for i in range(len(probs[0]))]
-            return labels, probs
         return None, None
 
-    def predict_proba(self, texts):
+    def _average(self, texts):
         texts = list(texts)
         totals: list[dict[str, float]] = [dict() for _ in texts]
         votes = [0] * len(texts)
-        ordered: list[str] = []
+        seen: list[str] = []
+        member_lists: list[tuple[str, list[str]]] = []
         for name, clf in self.members:
             try:
                 labels, probs = self._member_proba(clf, texts)
@@ -280,26 +394,40 @@ class EnsembleHeadAdapter:
                 labels, probs = None, None
             if labels is None or probs is None:
                 continue
+            member_lists.append((name, list(labels)))
             for lab in labels:
-                if lab not in ordered:
-                    ordered.append(lab)
+                if lab not in seen:
+                    seen.append(lab)
             for row_i, row in enumerate(probs):
                 votes[row_i] += 1
                 for lab, value in zip(labels, row):
                     totals[row_i][lab] = totals[row_i].get(lab, 0.0) + float(value)
-        if not ordered:
-            self._labels = []
-            return [[] for _ in texts]
-        self._labels = ordered
+        if not seen:
+            return [[] for _ in texts], []
+        canonical = CANONICAL_LABELS.get(self.task)
+        sets = {frozenset(labels) for _, labels in member_lists}
+        if canonical and sets == {frozenset(canonical)}:
+            ordered = list(canonical)
+        else:
+            ordered = seen
+            if len(sets) > 1 and not self._label_warned:
+                self._label_warned = True
+                detail = "; ".join(f"{name}={labels}" for name, labels in member_lists)
+                print(f"[WARN] {self.task} ensemble members do not share labels: {detail}", flush=True)
         matrix = []
         for row_i, acc in enumerate(totals):
             denom = float(max(votes[row_i], 1))
             matrix.append([acc.get(lab, 0.0) / denom for lab in ordered])
+        return matrix, ordered
+
+    def predict_proba(self, texts):
+        matrix, ordered = self._average(texts)
+        self._labels = ordered
         return matrix
 
     def predict(self, texts):
-        probabilities = self.predict_proba(texts)
-        if not self._labels:
+        probabilities, ordered = self._average(texts)
+        if not ordered:
             return ["Others / General" for _ in texts]
         labels = []
         for row in probabilities:
@@ -307,8 +435,54 @@ class EnsembleHeadAdapter:
                 labels.append("Others / General")
                 continue
             best = max(range(len(row)), key=lambda idx: row[idx])
-            labels.append(self._labels[best])
+            labels.append(ordered[best])
         return labels
+
+
+def _sequence_labels(clf: TransformerTextClassifier) -> list[str]:
+    id2label = getattr(getattr(clf.model, "config", None), "id2label", None) or {}
+    raw_n = getattr(getattr(clf.model, "config", None), "num_labels", None)
+    n_labels = 0
+    if raw_n not in (None, ""):
+        try:
+            n_labels = int(raw_n)
+        except (TypeError, ValueError):
+            n_labels = 0
+    if n_labels <= 0:
+        n_labels = len(id2label)
+    return [
+        str(id2label.get(i, id2label.get(str(i), str(i))))
+        for i in range(n_labels)
+    ]
+
+
+def _classifier_labels(clf, task: str) -> list[str] | None:
+    if hasattr(clf, "predict_proba_task") and hasattr(clf, "id2label"):
+        index = (getattr(clf, "id2label", {}) or {}).get(task) or {}
+        heads = getattr(clf, "heads", {task: True})
+        if task not in heads or not index:
+            return None
+        return [index[i] for i in range(len(index))]
+    if isinstance(clf, TransformerTextClassifier) and getattr(clf, "task", "sector") == task:
+        return _sequence_labels(clf)
+    return None
+
+
+def _report_label_agreement(pairs: list[tuple[str, object]], task: str) -> None:
+    found: list[tuple[str, list[str]]] = []
+    for name, clf in pairs:
+        labels = _classifier_labels(clf, task)
+        if labels:
+            found.append((name, labels))
+    if len(found) < 2:
+        return
+    first = found[0][1]
+    names = ", ".join(name for name, _ in found)
+    if all(labels == first for _, labels in found):
+        print(f"[OK] {task} labels match across {names}: {', '.join(first)}", flush=True)
+        return
+    detail = "; ".join(f"{name}={labels}" for name, labels in found)
+    print(f"[WARN] {task} label maps differ across {names}: {detail}", flush=True)
 
 
 def _load_label_maps(model_dir: Path) -> dict:
@@ -316,15 +490,8 @@ def _load_label_maps(model_dir: Path) -> dict:
     if maps_path.is_file():
         return json.loads(maps_path.read_text(encoding="utf-8"))
     return {
-        "sector": {
-            "Health & Sanitation": 0,
-            "Others / General": 1,
-            "Peace & Order": 2,
-            "Public Infrastructure": 3,
-            "Public Safety": 4,
-        },
-        "sentiment": {"Negative": 0, "Neutral": 1, "Positive": 2},
-        "priority": {"High": 0, "Low": 1, "Medium": 2, "Urgent": 3},
+        task: {name: index for index, name in enumerate(labels)}
+        for task, labels in CANONICAL_LABELS.items()
     }
 
 
@@ -500,6 +667,7 @@ def _sentiment_dirs() -> list[Path]:
 
 
 def load_transformer_models() -> None:
+    global sentiment_model, transformer_bank
     if not should_load_transformer():
         print("[INFO] Transformer load skipped (BRGY_LOAD_TRANSFORMER disabled)", flush=True)
         return
@@ -555,6 +723,7 @@ def load_transformer_models() -> None:
         print("[WARN] No transformer checkpoint could be loaded", flush=True)
         return
     _install_live_classifiers(loaded)
+    _report_label_agreement(loaded, "sector")
     if len(loaded) > 1:
         print(
             f"[OK] Live classifier is probability ensemble of {', '.join(name for name, _ in loaded)}",
@@ -580,7 +749,10 @@ def load_transformer_models() -> None:
         )
         with _lock:
             sentiment_model = live_sent
-            transformer_bank.update({name: clf for name, clf in sentiment_loaded})
+            merged = dict(transformer_bank)
+            merged.update({name: clf for name, clf in sentiment_loaded})
+            transformer_bank = merged
+        _report_label_agreement(sentiment_loaded, "sentiment")
         print(
             "[OK] Live sentiment classifier is "
             + (
@@ -595,11 +767,11 @@ def load_transformer_models() -> None:
 def raw_model_votes(text: str) -> list[dict]:
     """Raw mBERT / XLM-R / TF-IDF votes for the same complaint (no hybrid rules)."""
     votes: list[dict] = []
-    with _lock:
-        bank = list(transformer_bank.items())
-        tf_sector = tfidf_sector_model
-        tf_sent = tfidf_sentiment_model
-        tf_prio = tfidf_priority_model
+    snap = live_snapshot()
+    bank = snap["bank"]
+    tf_sector = snap["tfidf_sector"]
+    tf_sent = snap["tfidf_sentiment"]
+    tf_prio = snap["tfidf_priority"]
 
     def _pack(model_name: str, sector=None, sentiment=None, priority=None, sector_p=None, sent_p=None, prio_p=None):
         rec = {
@@ -670,13 +842,20 @@ def raw_model_votes(text: str) -> list[dict]:
 
 
 def start_transformer_preload() -> None:
+    global _preload_started
     if not should_load_transformer():
         print("[INFO] Transformer load skipped (BRGY_LOAD_TRANSFORMER disabled)", flush=True)
         return
+    with _lock:
+        if _preload_started:
+            return
+        _preload_started = True
     try:
         import transformers  # complete lazy-module init on this thread first
         import torch  # noqa: F401
     except Exception as exc:
+        with _lock:
+            _preload_started = False
         print(f"[WARN] Transformer backends unavailable: {exc}", flush=True)
         return
     thread = threading.Thread(target=load_transformer_models, daemon=True, name="load-transformers")
@@ -684,21 +863,20 @@ def start_transformer_preload() -> None:
 
 
 def runtime_status() -> dict:
-    with _lock:
-        multi = transformer_multitask is not None
-        name = transformer_name
-        bank_names = list(transformer_bank.keys())
-        sector_is_tf = transformer_sector_model is None or sector_model is tfidf_sector_model
+    snap = live_snapshot()
+    sector_is_tf = snap["transformer_sector"] is None or snap["sector"] is snap["tfidf_sector"]
     return {
-        "transformer_name": name,
-        "transformer_loaded": name is not None,
-        "transformer_models": bank_names,
-        "multitask": multi,
-        "tfidf_sector": tfidf_sector_model is not None,
-        "tfidf_sentiment": tfidf_sentiment_model is not None,
-        "tfidf_priority": tfidf_priority_model is not None,
-        "language": language_model is not None,
+        "transformer_name": snap["name"],
+        "transformer_loaded": snap["name"] is not None,
+        "transformer_models": [name for name, _clf in snap["bank"]],
+        "multitask": snap["multitask"] is not None,
+        "tfidf_sector": snap["tfidf_sector"] is not None,
+        "tfidf_sentiment": snap["tfidf_sentiment"] is not None,
+        "tfidf_priority": snap["tfidf_priority"] is not None,
+        "language": snap["language"] is not None,
         "sector_is_tfidf": sector_is_tf,
+        "device_request": os.environ.get("BRGY_TRANSFORMER_DEVICE", "auto"),
+        "model_request": os.environ.get("BRGY_TRANSFORMER_MODEL", "all"),
     }
 
 
@@ -706,21 +884,27 @@ def _live_is_transformer(model) -> bool:
     return isinstance(model, (_HeadAdapter, EnsembleHeadAdapter, TransformerTextClassifier, MultiTaskTransformerClassifier))
 
 
-def active_model_label(used_ml_sector: bool, used_ml_priority: bool, used_ml_sentiment: bool) -> str:
+def active_model_label(
+    used_ml_sector: bool,
+    used_ml_priority: bool,
+    used_ml_sentiment: bool,
+    snapshot: dict | None = None,
+) -> str:
+    snap = snapshot or live_snapshot()
     parts = []
-    name = transformer_name or "Transformer"
+    name = snap.get("name") or "Transformer"
     if used_ml_sector:
-        if _live_is_transformer(sector_model):
+        if _live_is_transformer(snap.get("sector")):
             parts.append(f"{name} Sector")
         else:
             parts.append("TF-IDF Sector")
     if used_ml_priority:
-        if _live_is_transformer(priority_model):
+        if _live_is_transformer(snap.get("priority")):
             parts.append(f"{name} Priority")
         else:
             parts.append("TF-IDF Priority")
     if used_ml_sentiment:
-        if _live_is_transformer(sentiment_model):
+        if _live_is_transformer(snap.get("sentiment")):
             parts.append(f"{name} Sentiment")
         else:
             parts.append("TF-IDF Sentiment")
@@ -729,5 +913,11 @@ def active_model_label(used_ml_sector: bool, used_ml_priority: bool, used_ml_sen
     return "Hybrid linguistic rules"
 
 
-load_edge_models()
-start_transformer_preload()
+def _autoload_enabled() -> bool:
+    flag = os.environ.get("BRGY_AUTOLOAD", "1").strip().lower()
+    return flag not in ("0", "false", "no", "off")
+
+
+if _autoload_enabled():
+    load_edge_models()
+    start_transformer_preload()

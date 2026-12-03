@@ -21,8 +21,8 @@
         "macro_f1": 0.9192
       },
       "sentiment": {
-        "accuracy": 0.9982,
-        "macro_f1": 0.918
+        "accuracy": 0.9993,
+        "macro_f1": 0.9662
       },
       "priority": {
         "accuracy": 0.9663,

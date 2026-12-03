@@ -1452,6 +1452,30 @@ def get_kpis() -> dict[str, Any]:
         conn.close()
 
 
+def get_sentiment_distribution(*, include_demo: bool = False) -> list[dict[str, Any]]:
+    """Live complaint shares. Empty when nothing has been stored."""
+    conn = get_connection()
+    try:
+        where = "" if include_demo else "WHERE is_demo=0"
+        rows = conn.execute(
+            f"SELECT sentiment, COUNT(*) AS cnt FROM complaints {where} GROUP BY sentiment"
+        ).fetchall()
+    finally:
+        conn.close()
+    counts = {str(r["sentiment"]): int(r["cnt"] or 0) for r in rows}
+    total = sum(counts.values())
+    if total <= 0:
+        return []
+    return [
+        {
+            "sentiment": name,
+            "count": counts.get(name, 0),
+            "pct": round(100.0 * counts.get(name, 0) / total, 1),
+        }
+        for name in ("Negative", "Neutral", "Positive")
+    ]
+
+
 def get_sentiment_trends() -> tuple[list[dict[str, Any]], str]:
     conn = get_connection()
     try:

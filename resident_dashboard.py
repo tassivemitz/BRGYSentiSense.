@@ -19,11 +19,18 @@ BASE_DIR = Path(__file__).resolve().parent
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
-# Pre-set environment to launch directly into the Resident Portal view
-os.environ["BRGY_INITIAL_VIEW"] = "resident"
 
-from prototype_main import main, launch_flet_dashboard
+def main() -> None:
+    os.environ["BRGY_INITIAL_VIEW"] = "resident"
+    from prototype_main import launch_flet_dashboard
+    from prototype_main import main as app_main
+
+    launch_flet_dashboard(
+        app_main,
+        app_title="Barangay SentiSense - Resident Portal",
+        preferred_port=8551,
+    )
+
 
 if __name__ == "__main__":
-    launch_flet_dashboard(main, app_title="Barangay SentiSense - Resident Portal", preferred_port=8551)
-
+    main()

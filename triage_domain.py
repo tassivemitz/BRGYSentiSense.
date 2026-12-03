@@ -74,7 +74,7 @@ VECTOR_TERMS = (
     "dengue", "lamok", "namok", "langaw", "nilalangaw", "ipis", "kino", "alulunte", "ulod",
     "worm", "parasite", "mosquito", "fly", "flies", "cockroach", "rat", "rats",
     "germ", "germs", "bacteria", "cholera", "typhoid", "leptospirosis",
-    "pagtatae", "diarrhea", "diarrhoea", "outbreak",
+    "pagtatae", "nagtatae", "magtatae", "diarrhea", "diarrhoea", "outbreak",
 )
 
 # Explicit resident request for Lupon / KP — outranks sanitation false friends
@@ -99,7 +99,7 @@ WASTE_ACCUMULATION_TERMS = (
 # Explicit cleaning / sanitation requests.
 CLEANING_REQUEST_TERMS = (
     "palinigan", "palimigan", "palinis", "palinig", "linigan", "linisan",
-    "linison", "linison", "maglinis", "paglinis", "linis", "pahid", "hugas",
+    "linison", "maglinis", "paglinis", "linis", "pahid", "hugas",
     "clean", "cleanup", "clean-up", "cleaning", "declog", "declogging",
     "disinfect", "disinfection", "sanitize", "sanitise", "sanitation",
     "sanitasyon", "desinfect",
@@ -121,6 +121,8 @@ NEIGHBOR_DISPUTE_TERMS = (
     "kapitbahay", "kataid", "bakod", "boundary", "lote", "hangganan",
     "encroachment", "usurpation", "border",
 )
+# "patawag" and "lupon" are also in EXPLICIT_LUPON_TERMS. Both signals should
+# fire: one names the Lupon desk, the other marks the message as a dispute.
 DISPUTE_CONFLICT_TERMS = (
     "away", "alitan", "irereklamo", "ireklamo", "sumbong", "patawag", "lupon",
     "dispute", "neighbor", "neighbour",
@@ -293,11 +295,24 @@ HEALTH_SANITATION_KEYWORDS = tuple(
 )
 
 
+# Longer stems may take a real Bikol/Filipino prefix, plus one reduplicated
+# syllable (naglilinis, nagasira). Stems of 3 letters or fewer stay exact:
+# a free gap of up to 4 letters made "tai" and "udo" match unrelated words.
+_VERB_PREFIX = r"(?:nagpa|magpa|nagka|magka|pinag|naga|maga|naka|pina|ipa|nag|mag)"
+
+
+def _term_pattern(term: str) -> str:
+    escaped = re.escape(term)
+    if " " in term or "-" in term or len(term) <= 3:
+        return r"\b" + escaped + r"\b"
+    redup = re.escape(term[:2])
+    return rf"\b(?:{_VERB_PREFIX}(?:{redup})?)?{escaped}\b"
+
+
 def _has_term(text_lower: str, terms: tuple[str, ...]) -> bool:
-    """Word-boundary & Philippine verb-affix safe membership test against a vocabulary tuple."""
+    """Word-boundary match. Short stems are exact; longer stems allow a real affix."""
     for term in terms:
-        pattern = r"\b(?:(?:nag|mag|nagka|pinag)[a-z]{0,4})?" + re.escape(term) + r"\b"
-        if re.search(pattern, text_lower):
+        if re.search(_term_pattern(term), text_lower):
             return True
     return False
 
@@ -305,10 +320,28 @@ def _has_term(text_lower: str, terms: tuple[str, ...]) -> bool:
 def _matched_terms(text_lower: str, terms: tuple[str, ...]) -> list[str]:
     matched = []
     for term in terms:
-        pattern = r"\b(?:(?:nag|mag|nagka|pinag)[a-z]{0,4})?" + re.escape(term) + r"\b"
-        if re.search(pattern, text_lower):
+        if re.search(_term_pattern(term), text_lower):
             matched.append(term)
     return matched
+
+
+def official_sector(sector: str | None) -> str:
+    """Fold a model label onto one of the five manuscript sectors."""
+    text = (sector or "").strip()
+    if text in (SECTOR_HEALTH, SECTOR_SAFETY, SECTOR_INFRA, SECTOR_PEACE, SECTOR_GENERAL):
+        return text
+    folded = text.lower().replace("_", " ")
+    if "health" in folded or "sanitation" in folded:
+        return SECTOR_HEALTH
+    if "infra" in folded:
+        return SECTOR_INFRA
+    if "safety" in folded:
+        return SECTOR_SAFETY
+    if "peace" in folded or "order" in folded or "dispute" in folded:
+        return SECTOR_PEACE
+    if "general" in folded or "other" in folded or "admin" in folded:
+        return SECTOR_GENERAL
+    return SECTOR_GENERAL
 
 
 def build_signals(raw_text: str) -> dict:
@@ -549,7 +582,7 @@ def calibrate_sector(raw_text: str, sector: str | None) -> tuple[str, str | None
     and clearance inquiries stay Administrative Services.
     """
     signals = build_signals(raw_text)
-    normalized = sector or SECTOR_GENERAL
+    normalized = official_sector(sector)
     civic_only = is_administrative_inquiry(raw_text)
 
     # 1. Public Safety — a weapon, a gas fire, or reckless traffic.
@@ -621,8 +654,20 @@ def calibrate_sector(raw_text: str, sector: str | None) -> tuple[str, str | None
     if signals["has_private_line_cut"]:
         return SECTOR_PEACE, "neighbor cut a private utility line"
 
+    # A broken poste, streetlight, or bridge is a repair ticket. Garbage in the
+    # same message does not move it to Health. Dengue, carcasses, and an unlit
+    # road are already handled above.
+    text_lower = (raw_text or "").lower()
+    broken_fixture = bool(re.search(
+        r"\b(?:pundido|guba|sira|nabasag|basag|broken)\b", text_lower
+    )) and bool(re.search(
+        r"\b(?:poste|streetlight|street light|bumbilya|tulay)\b", text_lower
+    ))
+    if broken_fixture:
+        return SECTOR_INFRA, "broken public fixture"
+
     # Manuscript Health: solid waste, odor, animal waste, canal cleaning,
-    # desilting, and stagnant water. A mentioned poste does not move the waste.
+    # desilting, and stagnant water, when no broken public fixture was reported.
     if signals["has_drainage_blockage"]:
         return SECTOR_HEALTH, "drainage blockage / stagnant water: " + ", ".join(signals["blockage"][:4])
     if signals["is_sanitation"]:
@@ -716,6 +761,12 @@ def calibrate_priority(
     """
     Raises the priority floor for sanitation complaints. An unsanitary,
     disease-bearing condition next to homes cannot be a 'Low' ticket.
+
+    Missed garbage collection and a creek breeding site stay at High even
+    when the model says Urgent. Those are sanitation jobs for the next
+    collection or misting cycle. Urgent is reserved for a weapon, a gas
+    fire, or a sparking line, so the urgent queue is not filled by tickets
+    that are not immediately life-threatening.
     """
     signals = build_signals(raw_text)
     order = {"Low": 0, "Medium": 1, "High": 2, "Urgent": 3}

@@ -76,7 +76,7 @@ To address real-world deployment constraints in Philippine Local Government Unit
 
 ## Key System Features
 
-- **4-Class Language Detection**: Automatically distinguishes `Bikol-Naga`, `Tagalog/Filipino`, `English`, and `Taglish/Bikolish` (98.8% accuracy).
+- **4-Class Language Detection**: Automatically distinguishes `Bikol-Naga`, `Tagalog/Filipino`, `English`, and `Taglish/Bikolish`. No held-out accuracy is stored for this classifier.
 - **5 Municipal Governance Sectors**: Classifies concerns into `Health & Sanitation`, `Public Safety`, `Public Infrastructure`, `Peace & Order`, and `Others / General`.
 - **Dynamic Longitudinal Analytics**: 7-day real-time sentiment telemetry and automatic anomaly/spike alert detection based on grievance density.
 - **CSV Data Export**: 1-click administrative export of all citizen complaints and triage records to `exports/exported_complaints.csv`.

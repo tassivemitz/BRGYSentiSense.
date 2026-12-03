@@ -416,8 +416,21 @@
             "support": 43
           }
         },
-        "note": "Retrained in fp32 with class weights capped at 8."
+        "note": "Retrained in fp32 with class weights capped at 8. The first fp16 run scored macro F1 0.5016 because Positive was never predicted. Report this retrain, and say the first run failed."
       }
     }
+  },
+  "score_audit": {
+    "exact_text_leakage": "None. Fit and least-similar test share 0 cleaned texts. Unseen-offense fit and test share 0 offense titles.",
+    "label_map": "Saved id2label matches the scorer: sector is alphabetical, sentiment is Negative, Neutral, Positive. Scores are not scrambled labels.",
+    "least_similar_still_close": "All 59 offense titles in the 5,430-row test also appear in training. Against an 8,000-row training sample, median cosine to the nearest same-sector training complaint is 0.80, and 50.5 percent of test rows are at or above 0.80. The true nearest neighbor in the full 59,476-row fit set can only be closer. Sector macro F1 near 0.92 is real for this split and is not an estimate for a newly written complaint.",
+    "majority_baselines_on_5430": {
+      "sector_always_public_safety": {"accuracy": 0.2993, "macro_f1": 0.0921},
+      "sentiment_always_negative": {"accuracy": 0.9877, "macro_f1": 0.3313},
+      "priority_always_high": {"accuracy": 0.4164, "macro_f1": 0.147}
+    },
+    "before_fine_tuning": "The untuned head matches the majority baseline. XLM-RoBERTa before macro F1 0.0921 equals always predicting Public Safety. The jump to 0.92 is training versus a random head, not a field trial.",
+    "sentiment_accuracy": "Always predicting Negative already scores 0.9877 accuracy. The transformer accuracy near 0.998 is a 1-point gain. Cite macro F1. Neutral has 24 test rows and Positive has 43, so those class scores move sharply if a few labels change.",
+    "unseen_offense_structure": "480 rows are exactly 40 rows from each of 12 titles, not 480 independent complaints. Health macro contribution is one title, Improper Waste Disposal and Drainage Contamination. Infrastructure is one title, Damage to Public Infrastructure and Utility Facilities. TF-IDF F1 of 1.0 on those two classes is that single title. Peace and Order TF-IDF F1 is 0.1159."
   }
 }

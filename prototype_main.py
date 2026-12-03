@@ -6,11 +6,73 @@ import base64
 from pathlib import Path
 
 # Global UI scale for readability on desktop and larger displays.
+# sync_viewport() lowers this on tablet and phone widths.
 UI_SCALE = 1.18
+_VIEWPORT = {"width": 1280.0, "height": 860.0}
 
 def ui(value):
     """Scale visual dimensions while keeping layout logic readable."""
     return round(float(value) * UI_SCALE, 1)
+
+def sync_viewport(width=None, height=None):
+    """Remember the live window size and pick a readable scale for it."""
+    global UI_SCALE
+    try:
+        w = float(width) if width else 0.0
+    except (TypeError, ValueError):
+        w = 0.0
+    try:
+        h = float(height) if height else 0.0
+    except (TypeError, ValueError):
+        h = 0.0
+    if w >= 280:
+        _VIEWPORT["width"] = w
+    if h >= 280:
+        _VIEWPORT["height"] = h
+    live_w = _VIEWPORT["width"]
+    if live_w < 700:
+        UI_SCALE = 0.94
+    elif live_w < 1100:
+        UI_SCALE = 1.05
+    else:
+        UI_SCALE = 1.18
+
+def viewport_width():
+    return _VIEWPORT["width"]
+
+def viewport_height():
+    return _VIEWPORT["height"]
+
+def layout_bucket(width=None):
+    w = viewport_width() if width is None else float(width)
+    if w < 480:
+        return "xs"
+    if w < 700:
+        return "sm"
+    if w < 1100:
+        return "md"
+    return "lg"
+
+def phone_layout():
+    return viewport_width() < 700
+
+def fit_width(preferred, gutter=80):
+    """Cap a fixed control width so it stays inside the current window."""
+    try:
+        preferred = float(preferred)
+    except (TypeError, ValueError):
+        return preferred
+    available = viewport_width() - gutter
+    return round(min(preferred, max(220.0, available)), 1)
+
+def fit_height(preferred, gutter=120):
+    """Cap a dialog or panel height so it stays inside short windows."""
+    try:
+        preferred = float(preferred)
+    except (TypeError, ValueError):
+        return preferred
+    available = viewport_height() - gutter
+    return round(min(preferred, max(180.0, available)), 1)
 
 
 
@@ -149,14 +211,17 @@ def _boot_rag_engine():
     flag = os.environ.get("BRGY_INIT_RAG", "auto").strip().lower()
     if flag in ("0", "false", "no", "off"):
         print("[INFO] LlamaIndex RAG boot skipped", flush=True)
-    else:
-        try:
-            query_engine = init_rag_engine()
-            set_query_engine(query_engine)
-            print("[OK] LlamaIndex + Llama 3 query engine ready", flush=True)
-        except (Exception, KeyboardInterrupt) as _rag_err:
-            print(f"[WARN] RAG engine unavailable, using retrieval templates: {_rag_err}", flush=True)
-            query_engine = None
+        return
+    try:
+        # Build locally, then publish. A complaint submitted during boot still
+        # sees query_engine is None and uses the ordinance templates.
+        ready = init_rag_engine()
+        set_query_engine(ready)
+        query_engine = ready
+        print("[OK] LlamaIndex + Llama 3 query engine ready", flush=True)
+    except (Exception, KeyboardInterrupt) as _rag_err:
+        print(f"[WARN] RAG engine unavailable, using retrieval templates: {_rag_err}", flush=True)
+        query_engine = None
 
 threading.Thread(target=_boot_rag_engine, daemon=True, name="boot-rag").start()
 
@@ -324,7 +389,7 @@ def detect_language(text: str) -> str:
     if complaint_language(text) == "Bikol-Naga":
         return "Bikol-Naga"
 
-    # 1. Primary: Use trained Machine Learning Language Classifier (98.8% Accuracy)
+    # 1. Primary: trained language classifier. No held-out accuracy is stored for this pickle.
     if ir.language_model is not None:
         try:
             pred_lang = str(ir.language_model.predict([text])[0])
@@ -700,6 +765,8 @@ def make_inquiry_reply_column(
 def classify_complaint(raw_text: str) -> dict:
     original_input = raw_text or ""
     scrub = anonymize_text(original_input)
+    # Classification keeps the resident's wording. database.create_complaint
+    # runs anonymize_text again and stores only that scrubbed text.
     # Perform model inference and linguistic triage on the actual input text
     # so critical grievance vocabulary (e.g. 'nagsusuntukan', 'live wire') is never destroyed
     text = original_input.lower()
@@ -710,10 +777,13 @@ def classify_complaint(raw_text: str) -> dict:
     # 1. Language Detection
     language = detect_language(original_input)
 
+    # One snapshot so sector, sentiment, and priority come from the same publish.
+    models = ir.live_snapshot()
+
     # 2. Sector Classification with Hybrid Validation & Safety-First Guardrails
     sector = None
     ml_sec_prob = 0.0
-    live_sector_model = ir.sector_model
+    live_sector_model = models["sector"]
     if live_sector_model is not None:
         try:
             raw_sec_pred = str(live_sector_model.predict([original_input])[0])
@@ -725,9 +795,9 @@ def classify_complaint(raw_text: str) -> dict:
         except Exception:
             sector = None
 
-    if not sector and ir.tfidf_sector_model is not None:
+    if not sector and models["tfidf_sector"] is not None:
         try:
-            sector = normalize_sector(str(ir.tfidf_sector_model.predict([original_input])[0]))
+            sector = normalize_sector(str(models["tfidf_sector"].predict([original_input])[0]))
             used_ml_sector = True
         except Exception:
             sector = None
@@ -751,21 +821,21 @@ def classify_complaint(raw_text: str) -> dict:
     # 3. Sentiment Classification & Score
     sentiment = None
     sentiment_prob = None
-    if ir.sentiment_model is not None:
+    if models["sentiment"] is not None:
         try:
-            sentiment = str(ir.sentiment_model.predict([original_input])[0])
-            if hasattr(ir.sentiment_model, "predict_proba"):
-                sentiment_prob = float(max(ir.sentiment_model.predict_proba([original_input])[0]))
+            sentiment = str(models["sentiment"].predict([original_input])[0])
+            if hasattr(models["sentiment"], "predict_proba"):
+                sentiment_prob = float(max(models["sentiment"].predict_proba([original_input])[0]))
                 confidence_val = int(sentiment_prob * 100)
             used_ml_sentiment = True
         except Exception:
             sentiment = None
 
-    if sentiment is None and ir.tfidf_sentiment_model is not None:
+    if sentiment is None and models["tfidf_sentiment"] is not None:
         try:
-            sentiment = str(ir.tfidf_sentiment_model.predict([original_input])[0])
-            if hasattr(ir.tfidf_sentiment_model, "predict_proba"):
-                sentiment_prob = float(max(ir.tfidf_sentiment_model.predict_proba([original_input])[0]))
+            sentiment = str(models["tfidf_sentiment"].predict([original_input])[0])
+            if hasattr(models["tfidf_sentiment"], "predict_proba"):
+                sentiment_prob = float(max(models["tfidf_sentiment"].predict_proba([original_input])[0]))
                 confidence_val = int(sentiment_prob * 100)
             used_ml_sentiment = True
         except Exception:
@@ -790,16 +860,16 @@ def classify_complaint(raw_text: str) -> dict:
     # 4. Priority Triage - Composite Scoring (Manuscript Page 28-29)
     used_ml_priority = False
     priority = None
-    if ir.priority_model is not None:
+    if models["priority"] is not None:
         try:
-            priority = str(ir.priority_model.predict([original_input])[0])
+            priority = str(models["priority"].predict([original_input])[0])
             used_ml_priority = True
         except Exception:
             priority = None
 
-    if not priority and ir.tfidf_priority_model is not None:
+    if not priority and models["tfidf_priority"] is not None:
         try:
-            priority = str(ir.tfidf_priority_model.predict([original_input])[0])
+            priority = str(models["tfidf_priority"].predict([original_input])[0])
             used_ml_priority = True
         except Exception:
             priority = None
@@ -814,7 +884,6 @@ def classify_complaint(raw_text: str) -> dict:
         sentiment = calibration["sentiment"]
         if sentiment == "Negative":
             score = min(score, -0.80)
-            confidence_val = max(92, confidence_val)
         elif sentiment == "Positive":
             score = max(score, 0.40)
         else:
@@ -823,7 +892,9 @@ def classify_complaint(raw_text: str) -> dict:
         priority = calibration["priority"]
 
     confidence = f"{max(1, min(99, confidence_val))}%"
-    model = ir.active_model_label(used_ml_sector, used_ml_priority, used_ml_sentiment)
+    model = ir.active_model_label(
+        used_ml_sector, used_ml_priority, used_ml_sentiment, snapshot=models
+    )
 
     tags = [kw for kws in SECTOR_KEYWORDS.values() for kw in kws if kw in text][:3]
     if not tags:
@@ -908,18 +979,65 @@ def load_ragas_metrics(case_code: str | None = None, plan: dict | None = None) -
     return metrics
 
 
-def make_ragas_metrics_ui(metrics: dict | None) -> ft.Control:
+def _action_palette(dark: bool) -> dict:
+    """Colors for the recommended-action card. Light stays as the original card."""
+    if not dark:
+        return {
+            "card": "#FFFFFF",
+            "border": "#D8E4EF",
+            "soft": "#F6F9FC",
+            "wash": "#F7FAFD",
+            "wash_border": "#E1E8F0",
+            "ragas": "#EFF6FF",
+            "ragas_border": "#BFDBFE",
+            "text": TEXT_DARK,
+            "muted": TEXT_MUTED,
+            "title": "#22324A",
+            "accent": "#2F5DA8",
+            "accent_text": "#1D4ED8",
+            "value": "#1E40AF",
+            "sla": "#8A6426",
+            "divider": "#E1E8F0",
+            "kp": "#F8FAFD",
+            "kp_border": "#CBD8E6",
+            "kp_title": "#334E73",
+        }
+    return {
+        "card": "#151F2D",
+        "border": "#2A394B",
+        "soft": "#192433",
+        "wash": "#192433",
+        "wash_border": "#2A394B",
+        "ragas": "#1A2738",
+        "ragas_border": "#2E4664",
+        "text": "#E7EDF5",
+        "muted": "#9AA9BC",
+        "title": "#E7EDF5",
+        "accent": "#79A8F2",
+        "accent_text": "#9EC0F6",
+        "value": "#9EC0F6",
+        "sla": "#E2C48A",
+        "divider": "#2A394B",
+        "kp": "#192433",
+        "kp_border": "#2A394B",
+        "kp_title": "#D8E5F8",
+    }
+
+
+def make_ragas_metrics_ui(metrics: dict | None, dark: bool = False) -> ft.Control:
     """Render Faithfulness, Answer Relevance, and Context Precision from stored RAGAS evidence."""
+    palette = _action_palette(dark)
+
     def chip(label: str, value) -> ft.Control:
         return ft.Container(
             expand=True,
-            bgcolor="#F6F9FC",
-            border=ft.Border.all(1, "#D8E4EF"),
+            bgcolor=palette["soft"],
+            border=ft.Border.all(1, palette["border"]),
             border_radius=6,
             padding=ft.Padding.symmetric(horizontal=8, vertical=6),
             content=ft.Column([
-                ft.Text(label, size=ui(8.5), color=TEXT_MUTED),
-                ft.Text(format_ragas_value(value), size=ui(11), weight="bold", color="#1E40AF"),
+                ft.Text(label, size=ui(8.5), color=palette["muted"]),
+                ft.Text(format_ragas_value(value), size=ui(11), weight="bold", color=palette["value"]),
             ], spacing=1),
         )
 
@@ -941,18 +1059,18 @@ def make_ragas_metrics_ui(metrics: dict | None) -> ft.Control:
         caption = "Not evaluated — no RAGAS row in rag_evaluations yet."
 
     return ft.Container(
-        bgcolor="#EFF6FF",
-        border=ft.Border.all(1, "#BFDBFE"),
+        bgcolor=palette["ragas"],
+        border=ft.Border.all(1, palette["ragas_border"]),
         border_radius=7,
         padding=8,
         content=ft.Column([
-            ft.Text("Retrieval quality check", size=ui(10), weight="bold", color="#1D4ED8"),
-            ft.Text(caption, size=ui(8.5), color=TEXT_MUTED),
+            ft.Text("Retrieval quality check", size=ui(10), weight="bold", color=palette["accent_text"]),
+            ft.Text(caption, size=ui(8.5), color=palette["muted"]),
             ft.Row([
                 chip("Faithfulness", metrics.get("faithfulness") if metrics else None),
                 chip("Answer Relevance", metrics.get("answer_relevance") if metrics else None),
                 chip("Context Precision", metrics.get("context_precision") if metrics else None),
-            ], spacing=6),
+            ], spacing=6, run_spacing=6, wrap=True),
         ], spacing=5),
     )
 
@@ -985,57 +1103,60 @@ def make_model_votes_ui(votes: list | None) -> ft.Control:
     ], spacing=2)
 
 
-def make_action_plan_ui(plan: dict | None, triplet: dict | None = None, case_code: str | None = None) -> ft.Control:
+def make_action_plan_ui(plan: dict | None, triplet: dict | None = None, case_code: str | None = None, dark: bool = False) -> ft.Control:
     """Render the RAG action plan plus stored RAGAS scores for the linked case."""
     if not plan:
         return ft.Container()
+    palette = _action_palette(dark)
 
     steps_controls = [
-        ft.Text(f"• {step}", size=ui(10), color=TEXT_DARK)
+        ft.Text(f"• {step}", size=ui(10), color=palette["text"])
         for step in plan.get("steps", [])
     ]
 
     col_items = [
         ft.Row([
-            ico("policy", size=ui(15), color="#2F5DA8"),
+            ico("policy", size=ui(15), color=palette["accent"]),
             ft.Text(
                 "Recommended Barangay Action",
                 size=ui(10.5),
                 weight="bold",
-                color="#22324A",
+                color=palette["title"],
             ),
         ], spacing=6),
-        make_ragas_metrics_ui(load_ragas_metrics(case_code, plan)),
+        make_ragas_metrics_ui(load_ragas_metrics(case_code, plan), dark=dark),
         ft.Text(
             f"Policy Reference: {plan.get('ordinance', 'Barangay Ordinance')}",
             size=ui(10.5),
             weight="bold",
-            color=TEXT_DARK,
+            color=palette["text"],
         ),
         ft.Container(
-            bgcolor="#F6F9FC",
-            border=ft.Border.all(1, "#D8E4EF"),
+            bgcolor=palette["soft"],
+            border=ft.Border.all(1, palette["border"]),
             border_radius=7,
             padding=8,
             content=ft.Column([
                 ft.Row([
-                    ft.Text("Assigned Office", size=ui(9), color=TEXT_MUTED),
+                    ft.Text("Assigned Office", size=ui(9), color=palette["muted"]),
                     ft.Text(
                         plan.get("department", "Barangay Office"),
                         size=ui(9.5),
                         weight="bold",
-                        color=TEXT_DARK,
+                        color=palette["text"],
                         text_align=ft.TextAlign.RIGHT,
+                        expand=True,
                     ),
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 ft.Row([
-                    ft.Text("Target Response", size=ui(9), color=TEXT_MUTED),
+                    ft.Text("Target Response", size=ui(9), color=palette["muted"]),
                     ft.Text(
                         plan.get("sla", "24-48 hours"),
                         size=ui(9.5),
                         weight="bold",
-                        color="#8A6426",
+                        color=palette["sla"],
                         text_align=ft.TextAlign.RIGHT,
+                        expand=True,
                     ),
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
             ], spacing=4),
@@ -1045,26 +1166,26 @@ def make_action_plan_ui(plan: dict | None, triplet: dict | None = None, case_cod
     if triplet:
         col_items.append(
             ft.Container(
-                bgcolor="#F7FAFD",
-                border=ft.Border.all(1, "#E1E8F0"),
+                bgcolor=palette["wash"],
+                border=ft.Border.all(1, palette["wash_border"]),
                 border_radius=6,
                 padding=6,
                 content=ft.Text(
                     f"Classification: {triplet.get('sentiment')} · {triplet.get('sector')} · {triplet.get('context')}",
                     size=ui(9),
-                    color=TEXT_MUTED,
+                    color=palette["muted"],
                 ),
             )
         )
 
     col_items.extend([
-        ft.Divider(color="#E1E8F0", height=ui(8)),
-        ft.Text("Recommended next steps", size=ui(10), weight="bold", color=TEXT_DARK),
+        ft.Divider(color=palette["divider"], height=ui(8)),
+        ft.Text("Recommended next steps", size=ui(10), weight="bold", color=palette["text"]),
         *steps_controls,
         ft.Text(
             f"Precedent: {plan.get('precedent', 'General Protocol')}",
             size=ui(9.5),
-            color=TEXT_MUTED,
+            color=palette["muted"],
             italic=True,
         ),
     ])
@@ -1073,8 +1194,8 @@ def make_action_plan_ui(plan: dict | None, triplet: dict | None = None, case_cod
         kp = plan["kp_form_7"]
         col_items.append(
             ft.Container(
-                bgcolor="#F8FAFD",
-                border=ft.Border.all(1, "#CBD8E6"),
+                bgcolor=palette["kp"],
+                border=ft.Border.all(1, palette["kp_border"]),
                 border_radius=7,
                 padding=9,
                 content=ft.Column([
@@ -1083,39 +1204,40 @@ def make_action_plan_ui(plan: dict | None, triplet: dict | None = None, case_cod
                             "Katarungang Pambarangay — KP Form No. 7",
                             size=ui(10),
                             weight="bold",
-                            color="#334E73",
+                            color=palette["kp_title"],
+                            expand=True,
                         ),
-                        ft.Text("RA 7160 Sec. 410", size=ui(8.5), color=TEXT_MUTED),
+                        ft.Text("RA 7160 Sec. 410", size=ui(8.5), color=palette["muted"]),
                     ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                     ft.Text(
                         f"Cause of Action: {kp.get('cause_title', '')}",
                         size=ui(9.5),
                         weight="bold",
-                        color=TEXT_DARK,
+                        color=palette["text"],
                     ),
                     ft.Text(
                         f"Complainant: {kp.get('complainant')}  |  Respondent: {kp.get('respondent')}",
                         size=ui(9),
-                        color=TEXT_MUTED,
+                        color=palette["muted"],
                     ),
                     ft.Text(
                         f"Relief Sought: {kp.get('relief', '')}",
                         size=ui(9),
-                        color=TEXT_MUTED,
+                        color=palette["muted"],
                         italic=True,
                     ),
                     ft.Text(
                         f"Summons Timeline: {kp.get('notice_timeline', '3-5 days')}",
                         size=ui(8.5),
-                        color=TEXT_MUTED,
+                        color=palette["muted"],
                     ),
                 ], spacing=3),
             )
         )
 
     return ft.Container(
-        bgcolor="#FFFFFF",
-        border=ft.Border.all(1, "#D8E4EF"),
+        bgcolor=palette["card"],
+        border=ft.Border.all(1, palette["border"]),
         border_radius=8,
         padding=10,
         margin=ft.Margin.only(top=4, bottom=4),
@@ -1129,7 +1251,10 @@ def insert_complaint(
     classification: dict | None = None,
     resident_user_id: int | None = None,
 ) -> tuple[str, str]:
-    """Store one complaint atomically and return (case_code, tracking_pin)."""
+    """Store one complaint atomically and return (case_code, tracking_pin).
+
+    The database replaces raw_text with the anonymized form before INSERT.
+    """
     if classification is None:
         classification = classify_complaint(raw_text)
     tracking_pin = database.generate_tracking_pin()
@@ -1143,6 +1268,29 @@ def insert_complaint(
         is_demo=False,
     )
     return case_code, tracking_pin
+
+
+def training_corpus_lines() -> list[str]:
+    """Counts from the saved training report, not the older 500-record table."""
+    root = Path(__file__).resolve().parent
+    try:
+        report = json.loads((root / "models" / "synthetic_evaluation_report.json").read_text(encoding="utf-8"))
+        data = report.get("dataset") or {}
+        total = int(data.get("total_samples") or 0)
+        train = int(data.get("train_samples") or 0)
+        test = int(data.get("test_samples") or 0)
+        gap = json.loads((root / "models" / "manuscript_gap_report.json").read_text(encoding="utf-8"))
+        validation = int((gap.get("split") or {}).get("validation_rows") or 0)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return ["Training corpus counts were not found in the saved evaluation reports."]
+    if not total or not train or not test or not validation:
+        return ["Training corpus counts were not found in the saved evaluation reports."]
+    return [
+        f"Compiled corpus: {total:,} rows.",
+        f"Least-similar split: fit {train:,}, validation {validation:,}, test {test:,}.",
+        "No family is shared across fit, validation, and test. This is not the older 500-record, 70/15/15 table.",
+    ]
+
 
 def fetch_all_complaints():
     """Return only real resident submissions for the production dashboard."""
@@ -1396,10 +1544,13 @@ def main(page: ft.Page):
     try:
         page.window.width = 1420
         page.window.height = 880
-        page.window.min_width = 1120
-        page.window.min_height = 700
+        page.window.min_width = 360
+        page.window.min_height = 560
     except Exception:
         pass
+    _VIEWPORT["width"] = 1280.0
+    _VIEWPORT["height"] = 860.0
+    sync_viewport(getattr(page, "width", None), getattr(page, "height", None))
 
     def make_border(color_hex, width=ui(1)):
         return ft.Border.all(width, color_hex)
@@ -1618,13 +1769,12 @@ def main(page: ft.Page):
         path_field = ft.TextField(
             label="Selected image / local path",
             hint_text=r"Choose Browse, or paste C:\Users\...\Pictures\photo.jpg",
-            width=430,
             text_size=ui(11),
         )
         name_field = ft.TextField(
             label="Display name",
             value=display_name,
-            width=430,
+            width=fit_width(430),
             text_size=ui(11),
             read_only=is_admin,
         )
@@ -1797,7 +1947,7 @@ def main(page: ft.Page):
         profile_dlg = ft.AlertDialog(
             title=ft.Text("Admin Profile" if is_admin else "Resident Profile", weight="bold"),
             content=ft.Container(
-                width=500,
+                width=fit_width(500),
                 content=ft.Column([
                     ft.Row([
                         _profile_avatar(role, radius=ui(28)),
@@ -1812,10 +1962,10 @@ def main(page: ft.Page):
                     ], spacing=12),
                     ft.Divider(height=ui(10)),
                     name_field,
-                    ft.Row([
-                        ft.Container(content=path_field, expand=True),
-                        browse_button,
-                    ], spacing=7),
+                    ft.ResponsiveRow([
+                        ft.Container(content=path_field, col={"xs": 12, "sm": 8}),
+                        ft.Container(content=browse_button, col={"xs": 12, "sm": 4}),
+                    ], spacing=7, run_spacing=8),
                     selected_text,
                     error_text,
                 ], spacing=8, tight=True),
@@ -1843,26 +1993,26 @@ def main(page: ft.Page):
         first_setup = database.count_active_admins() == 0
         username_field = ft.TextField(
             label="Admin username" if first_setup else "Username",
-            width=330,
+            width=fit_width(330),
             autofocus=True,
             hint_text="e.g. barangayadmin",
         )
         display_name_field = ft.TextField(
             label="Display name",
-            width=330,
+            width=fit_width(330),
             hint_text="e.g. Barangay Administrator",
         )
         password_field = ft.TextField(
             label="Password",
             password=True,
             can_reveal_password=True,
-            width=330,
+            width=fit_width(330),
         )
         confirm_field = ft.TextField(
             label="Confirm password",
             password=True,
             can_reveal_password=True,
-            width=330,
+            width=fit_width(330),
         )
         login_error = ft.Text("", color="#EF4444", size=ui(11))
 
@@ -1936,7 +2086,7 @@ def main(page: ft.Page):
                 ),
             ], spacing=8),
             content=ft.Container(
-                width=370,
+                width=fit_width(370),
                 content=ft.Column(fields, spacing=8, tight=True),
             ),
             actions=[
@@ -2001,7 +2151,7 @@ def main(page: ft.Page):
                 ft.Text("Resident Feedback" if resident_feedback else "Case Evaluation", size=ui(14), weight="bold")
             ], spacing=8),
             content=ft.Container(
-                width=480,
+                width=fit_width(480),
                 content=ft.Column([
                     ft.Text(f"Case Target: {case_code} | Sector: {current_sector} | Sentiment: {current_sentiment}", size=ui(11), color="#2563EB", weight="bold"),
                     ft.Text(
@@ -2036,7 +2186,7 @@ def main(page: ft.Page):
                     sus_slider,
                     notes_field
                 ], spacing=5, tight=True, scroll=ft.ScrollMode.AUTO),
-                height=430
+                height=fit_height(430)
             ),
             actions=[
                 ft.TextButton(content=ft.Text("Cancel", size=ui(13.5)), on_click=lambda e: close_dialog(rating_dlg)),
@@ -2050,48 +2200,48 @@ def main(page: ft.Page):
         rag_stats = database.get_rag_evaluation_stats()
         kappa_lines = _kappa_lines(eval_stats)
         realism = eval_stats.get("overall_avg") if eval_stats.get("total") else None
+        dark_box = bool(ui_preferences.get("resident_dark") or ui_preferences.get("admin_dark"))
+        box_bg = "#17352E" if dark_box else "#ECFDF5"
+        box_border = "#2F6B58" if dark_box else "#A7F3D0"
+        box_title = "#8FD3B9" if dark_box else "#065F46"
+        box_text = "#C9E7DB" if dark_box else "#047857"
         blgu_dlg = ft.AlertDialog(
             title=ft.Row([
                 ico("verified", size=ui(24), color="#10B981"),
                 ft.Text("LGU System Validation & RA 10173 Compliance", size=ui(14), weight="bold")
             ], spacing=8),
             content=ft.Container(
-                width=500,
+                width=fit_width(500),
                 content=ft.Column([
                     ft.Container(
-                        bgcolor="#ECFDF5", border=ft.Border.all(1, "#A7F3D0"), border_radius=6, padding=10,
+                        bgcolor=box_bg, border=ft.Border.all(1, box_border), border_radius=6, padding=10,
                         content=ft.Column([
-                            ft.Text("LOCAL GOVERNMENT UNIT SYSTEM VALIDATION", size=ui(10), weight="bold", color="#065F46"),
-                            ft.Text("Scope: Barangay Governance Decision Support Framework", size=ui(11), weight="bold", color="#047857"),
-                            ft.Text("Validation Instrument: Realism & Plausibility Rating Rubric across Summons & Inquiries", size=ui(10), color="#065F46"),
+                            ft.Text("LOCAL GOVERNMENT UNIT SYSTEM VALIDATION", size=ui(10), weight="bold", color=box_title),
+                            ft.Text("Scope: Barangay Governance Decision Support Framework", size=ui(11), weight="bold", color=box_text),
+                            ft.Text("Validation Instrument: Realism & Plausibility Rating Rubric across Summons & Inquiries", size=ui(10), color=box_title),
                             ft.Text(
                                 f"Recorded rubric average: {realism:.2f} / 5.0 from {eval_stats.get('total', 0)} ratings"
                                 if realism else "Recorded rubric average: Not evaluated",
-                                size=ui(10.5), weight="bold", color="#047857"
+                                size=ui(10.5), weight="bold", color=box_text
                             ),
-                            ft.Text(kappa_lines[0], size=ui(10), color="#065F46"),
-                            ft.Text(kappa_lines[1], size=ui(10), color="#065F46"),
+                            ft.Text(kappa_lines[0], size=ui(10), color=box_title),
+                            ft.Text(kappa_lines[1], size=ui(10), color=box_title),
                             ft.Text(
                                 f"RAGAS faithfulness: {rag_stats['faithfulness']:.0%}" if rag_stats.get("faithfulness") is not None else "RAGAS faithfulness: Not evaluated",
-                                size=ui(10), color="#065F46"
+                                size=ui(10), color=box_title
                             ),
                         ], spacing=2)
                     ),
                     ft.Divider(height=ui(10)),
-                    ft.Text("DATA PRIVACY ACT OF 2012 (RA 10173) AUDIT:", size=ui(10.5), weight="bold", color="#1E293B"),
-                    ft.Text("• Shift to Synthetic Dataset: Raw personal records protected from disclosure.", size=ui(10), color="#475569"),
-                    ft.Text("• Pseudonymized Identifiers: Masked to standard citizen tokens.", size=ui(10), color="#475569"),
-                    ft.Text("• Intake scrubbing: Microsoft Presidio when installed, otherwise local phone/email/address/name masks.", size=ui(10), color="#475569"),
+                    ft.Text("DATA PRIVACY ACT OF 2012 (RA 10173) AUDIT:", size=ui(10.5), weight="bold", color=box_title if dark_box else "#1E293B"),
+                    ft.Text("• Shift to Synthetic Dataset: Raw personal records protected from disclosure.", size=ui(10), color=box_text if dark_box else "#475569"),
+                    ft.Text("• Pseudonymized Identifiers: Masked to standard citizen tokens.", size=ui(10), color=box_text if dark_box else "#475569"),
+                    ft.Text("• Intake scrubbing: Microsoft Presidio when installed, otherwise local phone/email/address/name masks.", size=ui(10), color=box_text if dark_box else "#475569"),
                     ft.Divider(height=ui(10)),
-                    ft.Text("MUNICIPAL DATASET ALLOCATION (500 RECORDS):", size=ui(10.5), weight="bold", color="#1E293B"),
-                    ft.Text("• Health & Sanitation: 100 entries (80 synthetic + 20 augmented)", size=ui(10), color="#475569"),
-                    ft.Text("• Public Safety: 100 entries (70 synthetic + 30 augmented)", size=ui(10), color="#475569"),
-                    ft.Text("• Public Infrastructure: 100 entries (90 synthetic + 10 augmented)", size=ui(10), color="#475569"),
-                    ft.Text("• Peace & Order: 100 entries (60 synthetic + 40 augmented)", size=ui(10), color="#475569"),
-                    ft.Text("• Others / General: 100 entries (50 synthetic + 50 augmented)", size=ui(10), color="#475569"),
-                    ft.Text("• Split: 70% Train (350), 15% Validation (75), 15% Testing (75)", size=ui(10), color="#475569"),
+                    ft.Text("TRAINING CORPUS USED BY THIS SYSTEM:", size=ui(10.5), weight="bold", color=box_title if dark_box else "#1E293B"),
+                    *[ft.Text("• " + line, size=ui(10), color=box_text if dark_box else "#475569") for line in training_corpus_lines()],
                 ], spacing=6, tight=True, scroll=ft.ScrollMode.AUTO),
-                height=380
+                height=fit_height(380)
             ),
             actions=[
                 ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(blgu_dlg))
@@ -2164,7 +2314,7 @@ def main(page: ft.Page):
             dlg = ft.AlertDialog(
                 title=ft.Text("Keep your complaint history", weight="bold", color=TEXT_DARK),
                 content=ft.Container(
-                    width=410,
+                    width=fit_width(410),
                     content=ft.Column([
                         ft.Text(
                             "Guest access does not require registration. Your current cases can still be tracked using the Case ID and private PIN.",
@@ -2242,7 +2392,7 @@ def main(page: ft.Page):
                     ft.Text(case.get("status") or "Pending", size=ui(9.5), color=PRIMARY_BLUE),
                 ], spacing=1),
                 content=ft.Container(
-                    width=560, height=430,
+                    width=fit_width(560), height=fit_height(430),
                     content=ft.Column([
                         ft.Text("Complaint", size=ui(9), weight="bold", color=TEXT_MUTED),
                         ft.Text(case.get("raw_text") or "", size=ui(11), color=TEXT_DARK),
@@ -2323,7 +2473,7 @@ def main(page: ft.Page):
                 )
             dlg = ft.AlertDialog(
                 title=ft.Row([ico("assignment", size=ui(20), color=PRIMARY_BLUE), ft.Text("My Complaints", weight="bold", size=ui(14))], spacing=8),
-                content=ft.Container(width=540, height=390, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=10)),
+                content=ft.Container(width=fit_width(540), height=fit_height(390), content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=10)),
                 actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(dlg))],
             )
             open_dialog(dlg)
@@ -2355,14 +2505,14 @@ def main(page: ft.Page):
                 items = [ft.Text("No notifications for your tracked cases yet.", color=TEXT_MUTED)]
             dlg = ft.AlertDialog(
                 title=ft.Row([ico("notifications", size=ui(20), color=PRIMARY_BLUE), ft.Text("Notifications", weight="bold", size=ui(14))], spacing=8),
-                content=ft.Container(width=520, height=380, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=8)),
+                content=ft.Container(width=fit_width(520), height=fit_height(380), content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=8)),
                 actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(dlg))],
             )
             open_dialog(dlg)
 
         def show_track_case_dialog():
-            case_field = ft.TextField(label="Case ID", hint_text="BRGY-2026-000123", width=330)
-            pin_field = ft.TextField(label="Tracking PIN", password=True, can_reveal_password=True, width=330)
+            case_field = ft.TextField(label="Case ID", hint_text="BRGY-2026-000123", width=fit_width(330))
+            pin_field = ft.TextField(label="Tracking PIN", password=True, can_reveal_password=True, width=fit_width(330))
             error_text = ft.Text("", color="#DC2626", size=ui(10))
 
             def track_case(e):
@@ -2397,7 +2547,7 @@ def main(page: ft.Page):
 
             dlg = ft.AlertDialog(
                 title=ft.Row([ico("search", size=ui(20), color=PRIMARY_BLUE), ft.Text("Track a Case", weight="bold", size=ui(14))], spacing=8),
-                content=ft.Container(width=360, content=ft.Column([
+                content=ft.Container(width=fit_width(360), content=ft.Column([
                     ft.Text("Enter the Case ID and private tracking PIN given when the complaint was submitted.", size=ui(10.5), color=TEXT_MUTED),
                     case_field, pin_field, error_text,
                 ], spacing=8, tight=True)),
@@ -2411,7 +2561,7 @@ def main(page: ft.Page):
         def show_privacy_dialog():
             dlg = ft.AlertDialog(
                 title=ft.Row([ico("privacy_tip", size=ui(20), color=PRIMARY_BLUE), ft.Text("Privacy & Case Access", weight="bold", size=ui(14))], spacing=8),
-                content=ft.Container(width=500, content=ft.Column([
+                content=ft.Container(width=fit_width(500), content=ft.Column([
                     ft.Text("Barangay Decision Support System supports both guest access and optional resident accounts.", size=ui(11), color=TEXT_DARK),
                     ft.Text(
                         "• Guest access does not require registration. Save your Case ID and private tracking PIN.\n"
@@ -2482,8 +2632,21 @@ def main(page: ft.Page):
                                 content=ico("account_balance", size=ui(21), color="white"),
                             ),
                             ft.Column([
-                                ft.Text("Barangay Decision Support System", size=ui(17), weight="bold", color=PRIMARY_BLUE_DARK),
-                                ft.Text("Resident Feedback and Case Tracking Portal", size=ui(9.5), color=TEXT_MUTED),
+                                ft.Text(
+                                    "Barangay DSS" if phone_layout() else "Barangay Decision Support System",
+                                    size=ui(16 if phone_layout() else 17),
+                                    weight="bold",
+                                    color=PRIMARY_BLUE_DARK,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                                ft.Text(
+                                    "Resident Portal" if phone_layout() else "Resident Feedback and Case Tracking Portal",
+                                    size=ui(10),
+                                    color=TEXT_MUTED,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
                             ], spacing=1, expand=True),
                         ], spacing=10),
                     ),
@@ -2506,8 +2669,8 @@ def main(page: ft.Page):
                                 ),
                                 content=ft.Row([
                                     ft.Column([
-                                        ft.Text(resident_display_name(), size=ui(11), weight="bold", color=TEXT_DARK, text_align=ft.TextAlign.RIGHT),
-                                        ft.Text(resident_email() or "Resident Services", size=ui(8.5), color=TEXT_MUTED, text_align=ft.TextAlign.RIGHT),
+                                        ft.Text(resident_display_name(), size=ui(11), weight="bold", color=TEXT_DARK, text_align=ft.TextAlign.RIGHT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                        ft.Text(resident_email() or "Resident Services", size=ui(8.5), color=TEXT_MUTED, text_align=ft.TextAlign.RIGHT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                                     ], spacing=0, horizontal_alignment=ft.CrossAxisAlignment.END),
                                     _profile_avatar("resident", radius=ui(18), accent=PRIMARY_BLUE_DARK, bg=SOFT_BLUE),
                                 ], spacing=9),
@@ -2522,8 +2685,18 @@ def main(page: ft.Page):
         )
 
         def nav_item(icon_name, label, handler, active=False, badge=None):
+            short = {
+                "New Conversation": "New",
+                "My Complaints": "Complaints",
+                "Track Case": "Track",
+                "Notifications": "Alerts",
+                "Create Account": "Account",
+                "Exit Guest": "Exit",
+                "Sign Out": "Exit",
+            }
+            shown = short.get(label, label) if phone_layout() else label
             controls = [ico(icon_name, size=ui(16), color=PRIMARY_BLUE if active else TEXT_SECONDARY),
-                        ft.Text(label, size=ui(11.5), weight="bold" if active else "normal", color=PRIMARY_BLUE if active else TEXT_SECONDARY)]
+                        ft.Text(shown, size=ui(11.5), weight="bold" if active else "normal", color=PRIMARY_BLUE if active else TEXT_SECONDARY)]
             if badge is not None:
                 controls.append(
                     ft.Container(
@@ -2534,7 +2707,7 @@ def main(page: ft.Page):
                     )
                 )
             return ft.Container(
-                padding=ft.Padding.symmetric(horizontal=12, vertical=9),
+                padding=ft.Padding.symmetric(horizontal=8 if phone_layout() else 12, vertical=8),
                 bgcolor=SOFT_BLUE if active else HEADER_BG,
                 border_radius=6,
                 content=ft.Row(controls, spacing=6),
@@ -2561,20 +2734,29 @@ def main(page: ft.Page):
         )
 
         def bot_bubble(content_control, width=600):
-            bubble = ft.Container(
-                col={"xs": 12, "md": 9},
-                content=content_control if isinstance(content_control, ft.Control) else ft.Text(str(content_control), size=ui(12.5), color=TEXT_DARK),
-                bgcolor=SURFACE_ALT, border=ft.Border.all(1, BORDER_COLOR), padding=12, border_radius=8,
-            )
-            return ft.ResponsiveRow([bubble], alignment=ft.MainAxisAlignment.START)
+            body = content_control if isinstance(content_control, ft.Control) else ft.Text(str(content_control), size=ui(12.5), color=TEXT_DARK)
+            return ft.Row([
+                ft.Container(
+                    expand=True,
+                    content=body,
+                    bgcolor=SURFACE_ALT,
+                    border=ft.Border.all(1, BORDER_COLOR),
+                    padding=12,
+                    border_radius=8,
+                ),
+            ])
 
         def user_bubble(text, width=400):
-            bubble = ft.Container(
-                col={"xs": 12, "md": 8},
-                content=ft.Text(text, size=ui(12.5), color="white"),
-                bgcolor=PRIMARY_BLUE, padding=12, border_radius=8,
-            )
-            return ft.ResponsiveRow([bubble], alignment=ft.MainAxisAlignment.END)
+            return ft.Row([
+                ft.Container(expand=1 if phone_layout() else 3),
+                ft.Container(
+                    expand=6 if phone_layout() else 4,
+                    content=ft.Text(text, size=ui(12.5), color="white"),
+                    bgcolor=PRIMARY_BLUE,
+                    padding=12,
+                    border_radius=8,
+                ),
+            ], vertical_alignment=ft.CrossAxisAlignment.START)
 
         def send_preset_sector(sector_title, sample_text):
             input_field.value = sample_text
@@ -2621,7 +2803,7 @@ def main(page: ft.Page):
                     ft.Text(item.get("subtitle", ""), size=ui(11), color=TEXT_MUTED),
                     ft.Container(height=ui(4)),
                     chips_row
-                ], spacing=2), width=460))
+                ], spacing=2)))
             elif item.get("kind") == "greeting_reply":
                 chat_list.controls.append(
                     bot_bubble(
@@ -2633,7 +2815,7 @@ def main(page: ft.Page):
                             ft.Text("• Infrastructure: Damaged roads, drainage, clogged canals/esteros, streetlights\n• Safety & Peace/Order: Excessive noise, disturbances, brawls, public intoxication\n• Health & Sanitation: Uncollected garbage, dengue prevention, medical supplies, health center concerns", size=ui(10.5), color=TEXT_MUTED),
                             ft.Container(height=ui(4)),
                             ft.Text("Please enter your concern below or choose a service category above.", size=ui(11), color=PRIMARY_BLUE, italic=True)
-                        ], spacing=3), width=460
+                        ], spacing=3)
                     )
                 )
             elif item.get("kind") == "gratitude_reply":
@@ -2642,7 +2824,7 @@ def main(page: ft.Page):
                         ft.Column([
                             ft.Text("Thank you for using the Resident Feedback Portal.", size=ui(12.5), color=TEXT_DARK, weight="bold"),
                             ft.Text("The barangay is always dedicated to serving our community. Please let us know if you have any additional concerns or feedback.", size=ui(11.5), color=TEXT_DARK)
-                        ], spacing=3), width=440
+                        ], spacing=3)
                     )
                 )
             elif item.get("kind") == "inquiry_reply":
@@ -2663,7 +2845,6 @@ def main(page: ft.Page):
                             border=BORDER_COLOR,
                             accent=PRIMARY_BLUE,
                         ),
-                        width=460,
                     )
                 )
             elif item.get("kind") == "clarification_reply":
@@ -2674,7 +2855,7 @@ def main(page: ft.Page):
                             ft.Text("Please include what happened, where it happened, and how urgent the situation is.", size=ui(11.5), color=TEXT_DARK),
                             ft.Container(height=ui(3)),
                             ft.Text("You may type in Bikol-Naga, Filipino, English, or mixed languages.", size=ui(10.5), color=TEXT_MUTED, italic=True)
-                        ], spacing=3), width=460
+                        ], spacing=3)
                     )
                 )
             elif item.get("kind") == "analysis":
@@ -2708,11 +2889,11 @@ def main(page: ft.Page):
                                 ft.Text(f"• Priority: {prio}", size=ui(11.5), color="#DC2626" if prio in ("Urgent", "High") else PRIMARY_BLUE, weight="bold"),
                             ], spacing=10, wrap=True),
                             ft.Text(f"• Detected Language: {c_data.get('language', 'Bikol-Naga')}", size=ui(11), color=TEXT_MUTED),
-                            make_action_plan_ui(c_data.get("action_plan"), c_data.get("triplet"), code),
+                            make_action_plan_ui(c_data.get("action_plan"), c_data.get("triplet"), code, dark=dark_mode),
                             ft.Text(f"This issue has been logged under Case {code} and escalated to the Barangay Admin Triage Queue.", size=ui(11), color=TEXT_DARK, italic=True),
                             ft.Text(
                                 f"Tracking PIN: {tracking_pin}" if tracking_pin else "Use Track Case with your saved tracking PIN.",
-                                size=ui(10.5), weight="bold", color="#047857"
+                                size=ui(10.5), weight="bold", color=SUCCESS_TEXT
                             ),
                             ft.Container(height=ui(4)),
                             ft.OutlinedButton(
@@ -2722,7 +2903,7 @@ def main(page: ft.Page):
                                 ], spacing=4),
                                 on_click=lambda e, c=code: open_intervenor_rating_dialog(c, resident_feedback=True)
                             )
-                        ], spacing=4), width=460
+                        ], spacing=4)
                     )
                 )
 
@@ -2854,7 +3035,7 @@ def main(page: ft.Page):
                             ft.Text("• Infrastructure: Damaged roads, drainage, clogged canals/esteros, streetlights\n• Safety & Peace/Order: Excessive noise, disturbances, brawls, public intoxication\n• Health & Sanitation: Uncollected garbage, dengue prevention, medical supplies, health center concerns", size=ui(10.5), color=TEXT_MUTED),
                             ft.Container(height=ui(4)),
                             ft.Text("Please enter your concern below or choose a service category above.", size=ui(11), color=PRIMARY_BLUE, italic=True)
-                        ], spacing=3), width=460
+                        ], spacing=3)
                     )
                 )
                 input_field.value = ""
@@ -2868,7 +3049,7 @@ def main(page: ft.Page):
                         ft.Column([
                             ft.Text("Thank you for using the Resident Feedback Portal.", size=ui(12.5), color=TEXT_DARK, weight="bold"),
                             ft.Text("The barangay is always dedicated to serving our community. Please let us know if you have any additional concerns or feedback.", size=ui(11.5), color=TEXT_DARK)
-                        ], spacing=3), width=440
+                        ], spacing=3)
                     )
                 )
                 input_field.value = ""
@@ -2893,7 +3074,7 @@ def main(page: ft.Page):
                             ft.Text("• \"Pundido na an poste sa Zone 4, napakadilim na sa gabi.\"\n• \"Barado na an kanal sa may kanto, baho na an tubig.\"\n• \"Gusto ko magpatawag sa Lupon, dai nagbabayad nin utang.\"\n• \"May dengue outbreak sa purok namin, kailangan fogging.\"\n• \"Delikado, may lasing na may patalim sa kalsada.\"", size=ui(10.5), color=PRIMARY_BLUE, italic=True),
                             ft.Container(height=ui(3)),
                             ft.Text("You may type in Bikol-Naga, Filipino, English, or mixed languages.", size=ui(10.5), color=TEXT_MUTED, italic=True)
-                        ], spacing=3), width=460
+                        ], spacing=3)
                     )
                 )
                 input_field.value = ""
@@ -2967,14 +3148,17 @@ def main(page: ft.Page):
                             ft.Text(f"• Priority: {classified['priority']}", size=ui(11), color="#DC2626" if classified['priority'] in ("Urgent", "High") else PRIMARY_BLUE, weight="bold")
                         ], spacing=8, wrap=True),
                         ft.Text(f"• Detected Language: {classified['language']}", size=ui(10.5), color=TEXT_MUTED),
-                        make_action_plan_ui(classified.get("action_plan"), classified.get("triplet"), code),
+                        make_action_plan_ui(classified.get("action_plan"), classified.get("triplet"), code, dark=dark_mode),
                         ft.Text(f"Official report logged under Case {code} and dispatched to the Barangay Admin Triage Queue.", size=ui(10.5), color=TEXT_MUTED, italic=True),
                         ft.Container(
-                            bgcolor="#ECFDF5", border=ft.Border.all(1, "#A7F3D0"), border_radius=6, padding=8,
+                            bgcolor="#17352E" if dark_mode else "#ECFDF5",
+                            border=ft.Border.all(1, "#2F6B58" if dark_mode else "#A7F3D0"),
+                            border_radius=6,
+                            padding=8,
                             content=ft.Column([
-                                ft.Text("PRIVATE TRACKING CREDENTIALS", size=ui(9), weight="bold", color="#047857"),
+                                ft.Text("PRIVATE TRACKING CREDENTIALS", size=ui(9), weight="bold", color="#8FD3B9" if dark_mode else "#047857"),
                                 ft.Text(f"Case ID: {code}", size=ui(10.5), weight="bold", color=TEXT_DARK),
-                                ft.Text(f"Tracking PIN: {tracking_pin}", size=ui(12), weight="bold", color="#047857"),
+                                ft.Text(f"Tracking PIN: {tracking_pin}", size=ui(12), weight="bold", color="#8FD3B9" if dark_mode else "#047857"),
                                 ft.Text("Save this PIN. It is required to track the case after the app is restarted.", size=ui(9), color=TEXT_MUTED),
                             ], spacing=2),
                         ),
@@ -2999,7 +3183,7 @@ def main(page: ft.Page):
                             ], spacing=4),
                             on_click=lambda e, c=code: open_intervenor_rating_dialog(c, resident_feedback=True)
                         )
-                    ], spacing=4), width=460
+                    ], spacing=4)
                 )
             )
 
@@ -3043,10 +3227,10 @@ def main(page: ft.Page):
                     bgcolor=CARD_BG,
                     border=ft.Border.all(1, BORDER_COLOR),
                     border_radius=10,
-                    padding=18,
+                    padding=12 if phone_layout() else 18,
                     content=ft.Row([
                         ft.Column([
-                            ft.Text("Magandang araw!", size=ui(23), weight="w500", color=PRIMARY_BLUE_DARK),
+                            ft.Text("Magandang araw!", size=ui(20 if phone_layout() else 23), weight="w500", color=PRIMARY_BLUE_DARK),
                             ft.Text(
                                 "Submit a barangay complaint, community concern, or service inquiry. "
                                 "Your report will receive a private Case ID and tracking PIN.",
@@ -3103,7 +3287,7 @@ def main(page: ft.Page):
                                 bgcolor=SOFT_BLUE, padding=8, border_radius=7,
                             ),
                         ], spacing=6),
-                    ]),
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 ),
                 ft.Container(height=ui(10)),
                 ft.Container(
@@ -3111,7 +3295,7 @@ def main(page: ft.Page):
                     bgcolor=CARD_BG,
                     border=ft.Border.all(1, BORDER_COLOR),
                     border_radius=10,
-                    padding=26,
+                    padding=12 if phone_layout() else 26,
                     content=ft.Column([
                         ft.Row([
                             ft.Column([
@@ -3125,7 +3309,7 @@ def main(page: ft.Page):
                                 padding=ft.Padding.symmetric(horizontal=9, vertical=5),
                                 border_radius=6,
                             ),
-                        ]),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                         ft.Divider(color=BORDER_COLOR, height=ui(14)),
                         chat_list,
                         ft.Divider(color=BORDER_COLOR, height=ui(12)),
@@ -3437,7 +3621,7 @@ def main(page: ft.Page):
                     ft.Text("Priority Case Queue (Urgent & High Triage)", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
-                    width=540, height=400,
+                    width=fit_width(540), height=fit_height(400),
                     content=ft.Column([
                         ft.Row([
                             ft.Text(f"Showing top {len(case_items)} prioritized incidents", size=ui(12.5), color=TEXT_MUTED),
@@ -3492,7 +3676,7 @@ def main(page: ft.Page):
             task_dlg = ft.AlertDialog(
                 title=ft.Text(title, size=ui(17), weight="bold", color=TEXT_DARK),
                 content=ft.Container(
-                    width=610, height=430,
+                    width=fit_width(610), height=fit_height(430),
                     content=ft.Column([
                         ft.Text(f"{len(cases)} case(s) currently in this workflow stage.", size=ui(11.5), color=TEXT_MUTED),
                         ft.Divider(color=CARD_BORDER, height=ui(8)),
@@ -3633,8 +3817,8 @@ def main(page: ft.Page):
                     ft.Text("Resident Feedback Logs", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
-                    width=620,
-                    height=450,
+                    width=fit_width(620),
+                    height=fit_height(450),
                     content=ft.Column([
                         ft.Text(
                             f"Feedback submissions: {len(feedback_entries)}",
@@ -3656,7 +3840,7 @@ def main(page: ft.Page):
                     ft.Text("7-Day Longitudinal Sentiment Analytics", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
-                    width=500, height=350,
+                    width=fit_width(500), height=fit_height(350),
                     content=ft.Column([
                         ft.Text("Longitudinal Sentiment Shifts & Anomaly Detection", size=ui(12.5), weight="bold", color="white"),
                         ft.Text("Monitors citizen sentiment fluctuations across Bikol-Naga, Filipino, and English submissions to identify localized service disruptions.", size=ui(12), color=TEXT_MUTED),
@@ -3666,14 +3850,19 @@ def main(page: ft.Page):
                             content=ft.Column([
                                 ft.Text("CURRENT ANOMALY / SPIKE ALERT", size=ui(11), weight="bold", color=ACCENT_RED),
                                 ft.Text(spike_warning_text, size=ui(12.5), weight="bold", color="white"),
-                                ft.Text("Anomaly trigger: Grievance density exceeds 2.5x baseline moving average within a 24-hour reporting window.", size=ui(11), color=TEXT_MUTED)
+                                ft.Text("Anomaly trigger: 25 or more negative complaints in one day, or the busiest day has more than 15 negatives and an average score below -0.60.", size=ui(11), color=TEXT_MUTED)
                             ], spacing=3)
                         ),
                         ft.Divider(color=CARD_BORDER, height=ui(8)),
-                        ft.Text("SEVERITY DISTRIBUTION (CORPUS):", size=ui(11.5), weight="bold", color=TEXT_MUTED),
-                        ft.Text("• Negative Sentiment (Critical / Action Needed): ~72% of submissions", size=ui(11.5), color=ACCENT_RED),
-                        ft.Text("• Neutral Sentiment (Administrative Inquiries / Clarifications): ~18%", size=ui(11.5), color=ACCENT_ORANGE),
-                        ft.Text("• Positive Sentiment (Commendations & Resolution Confirmations): ~10%", size=ui(11.5), color=ACCENT_GREEN),
+                        ft.Text("SENTIMENT SHARE OF STORED COMPLAINTS:", size=ui(11.5), weight="bold", color=TEXT_MUTED),
+                        *([
+                            ft.Text(
+                                f"• {row['sentiment']}: {row['count']} ({row['pct']}%)",
+                                size=ui(11.5),
+                                color={"Negative": ACCENT_RED, "Neutral": ACCENT_ORANGE, "Positive": ACCENT_GREEN}.get(row["sentiment"], TEXT_MUTED),
+                            )
+                            for row in database.get_sentiment_distribution()
+                        ] or [ft.Text("• No stored complaints yet.", size=ui(11.5), color=TEXT_MUTED)]),
                     ], spacing=6, scroll=ft.ScrollMode.AUTO)
                 ),
                 actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(s_dlg))]
@@ -3701,7 +3890,7 @@ def main(page: ft.Page):
                     ft.Text("Sectoral Resource Allocation & Governance Report", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
-                    width=520, height=360,
+                    width=fit_width(520), height=fit_height(360),
                     content=ft.Column([
                         ft.Text("Municipal Sector Breakdown across active registered cases:", size=ui(12), color=TEXT_MUTED),
                         ft.Divider(color=CARD_BORDER, height=ui(8)),
@@ -3734,7 +3923,7 @@ def main(page: ft.Page):
                     ft.Text("Precedent & Legal Governance Library (RAG Knowledgebase)", size=ui(17), weight="bold", color=TEXT_DARK)
                 ], spacing=8),
                 content=ft.Container(
-                    width=520, height=380,
+                    width=fit_width(520), height=fit_height(380),
                     content=ft.Column([
                         ft.Text("All AI triage recommendations are grounded in indexed local ordinances and national laws:", size=ui(12), color=TEXT_MUTED),
                         ft.Divider(color=CARD_BORDER, height=ui(8)),
@@ -3768,7 +3957,7 @@ def main(page: ft.Page):
                 items = [ft.Text("No audit records yet.", color=TEXT_MUTED)]
             audit_dlg = ft.AlertDialog(
                 title=ft.Row([ico("history", size=ui(23), color=ACCENT_BLUE), ft.Text("Audit Log", size=ui(17), weight="bold", color=TEXT_DARK)], spacing=8),
-                content=ft.Container(width=560, height=420, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=6)),
+                content=ft.Container(width=fit_width(560), height=fit_height(420), content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=6)),
                 actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(audit_dlg))],
             )
             open_dialog(audit_dlg)
@@ -3861,12 +4050,12 @@ def main(page: ft.Page):
                     )
                 )
 
-            username = ft.TextField(label="Username", width=250)
-            display_name = ft.TextField(label="Display name", width=250)
+            username = ft.TextField(label="Username", width=fit_width(250))
+            display_name = ft.TextField(label="Display name", width=fit_width(250))
             role = ft.Dropdown(
                 label="Role",
                 value="officer",
-                width=250,
+                width=fit_width(250),
                 options=[
                     ft.dropdown.Option("admin"),
                     ft.dropdown.Option("officer"),
@@ -3877,7 +4066,7 @@ def main(page: ft.Page):
                 label="Password (8+ characters)",
                 password=True,
                 can_reveal_password=True,
-                width=250,
+                width=fit_width(250),
             )
             grant_super = ft.Checkbox(
                 label="Grant Super Admin privileges",
@@ -3915,8 +4104,8 @@ def main(page: ft.Page):
                     ft.Text("Super Admin · Staff & Access Control", size=ui(17), weight="bold", color=TEXT_DARK),
                 ], spacing=8),
                 content=ft.Container(
-                    width=680,
-                    height=520,
+                    width=fit_width(680),
+                    height=fit_height(520),
                     content=ft.Column([
                         ft.Text(
                             "Only a Super Admin can create, reset, promote, or disable staff accounts.",
@@ -3928,7 +4117,7 @@ def main(page: ft.Page):
                             user_items or [ft.Text("No users yet.", color=TEXT_MUTED)],
                             spacing=5,
                             scroll=ft.ScrollMode.AUTO,
-                            height=220,
+                            height=fit_height(220),
                         ),
                         ft.Divider(color=CARD_BORDER, height=ui(10)),
                         ft.Text("CREATE / RESET STAFF ACCOUNT", size=ui(11), weight="bold", color=TEXT_MUTED),
@@ -3975,7 +4164,7 @@ def main(page: ft.Page):
                     ft.Text("Super Admin Console", size=ui(18), weight="bold", color=TEXT_DARK),
                 ], spacing=8),
                 content=ft.Container(
-                    width=520,
+                    width=fit_width(520),
                     content=ft.Column([
                         ft.Text(
                             "Security, staff access, and system oversight.",
@@ -4055,7 +4244,7 @@ def main(page: ft.Page):
             settings_dlg = ft.AlertDialog(
                 title=ft.Row([ico("settings", size=ui(23), color=ACCENT_BLUE), ft.Text("Barangay Decision Support System Settings", size=ui(17), weight="bold", color=TEXT_DARK)], spacing=8),
                 content=ft.Container(
-                    width=560, height=430,
+                    width=fit_width(560), height=fit_height(430),
                     content=ft.Column([
                         ft.Text("SYSTEM STATUS", size=ui(11), weight="bold", color=TEXT_MUTED),
                         ft.ListTile(leading=ico("storage", color=ACCENT_GREEN), title=ft.Text("Database"), subtitle=ft.Text(f"SQLite · {complaint_count} complaints · integrity: {integrity}")),
@@ -4136,11 +4325,22 @@ def main(page: ft.Page):
             set_active_view("admin")
 
         def admin_nav_item(icon_name, label, handler, active=False, badge=None):
+            short = {
+                "Case Queue": "Queue",
+                "Case Review": "Review",
+                "Sentiment Trend": "Trend",
+                "Feedback Logs": "Logs",
+                "Sector Reports": "Sectors",
+                "Super Admin": "Admin",
+                "Resident Portal": "Resident",
+                "Sign Out": "Exit",
+            }
+            shown = short.get(label, label) if phone_layout() else label
             parts = [
-                ico(icon_name, size=ui(18), color=ACCENT_BLUE if active else TEXT_SECONDARY),
+                ico(icon_name, size=ui(16 if phone_layout() else 18), color=ACCENT_BLUE if active else TEXT_SECONDARY),
                 ft.Text(
-                    label,
-                    size=ui(14.5),
+                    shown,
+                    size=ui(12 if phone_layout() else 14.5),
                     weight="bold" if active else "normal",
                     color=ACCENT_BLUE if active else TEXT_SECONDARY,
                 ),
@@ -4155,7 +4355,7 @@ def main(page: ft.Page):
                     )
                 )
             return ft.Container(
-                padding=ft.Padding.symmetric(horizontal=16, vertical=12),
+                padding=ft.Padding.symmetric(horizontal=10 if phone_layout() else 16, vertical=8 if phone_layout() else 12),
                 bgcolor=SOFT_BLUE if active else HEADER_BG,
                 border_radius=8,
                 ink=True,
@@ -4166,7 +4366,7 @@ def main(page: ft.Page):
         admin_top_header = ft.Container(
             bgcolor=HEADER_BG,
             border=ft.Border.only(bottom=ft.BorderSide(1, CARD_BORDER)),
-            padding=ft.Padding.symmetric(horizontal=22, vertical=14),
+            padding=ft.Padding.symmetric(horizontal=12 if phone_layout() else 22, vertical=10 if phone_layout() else 14),
             content=ft.ResponsiveRow(
                 controls=[
                     ft.Container(
@@ -4178,8 +4378,21 @@ def main(page: ft.Page):
                                 content=ico("account_balance", size=ui(24), color="white"),
                             ),
                             ft.Column([
-                                ft.Text("Barangay Decision Support System", size=ui(24), weight="bold", color=ACCENT_BLUE),
-                                ft.Text("Barangay Administrative Decision Support Portal", size=ui(13), color=TEXT_MUTED),
+                                ft.Text(
+                                    "Barangay DSS" if phone_layout() else "Barangay Decision Support System",
+                                    size=ui(16 if phone_layout() else 22),
+                                    weight="bold",
+                                    color=ACCENT_BLUE,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                                ft.Text(
+                                    "Admin Portal" if phone_layout() else "Barangay Administrative Decision Support Portal",
+                                    size=ui(11 if phone_layout() else 13),
+                                    color=TEXT_MUTED,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
                             ], spacing=1, expand=True),
                         ], spacing=13),
                     ),
@@ -4198,8 +4411,8 @@ def main(page: ft.Page):
                                 on_click=lambda e: open_profile_dialog("admin"),
                                 content=ft.Row([
                                     ft.Column([
-                                        ft.Text(current_admin_name(), size=ui(14), weight="bold", color=TEXT_DARK),
-                                        ft.Text(current_admin_role_label(), size=ui(12), color=TEXT_MUTED),
+                                        ft.Text(current_admin_name(), size=ui(14), weight="bold", color=TEXT_DARK, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                        ft.Text(current_admin_role_label(), size=ui(12), color=TEXT_MUTED, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                                     ], spacing=0, horizontal_alignment=ft.CrossAxisAlignment.END),
                                     _profile_avatar("admin", radius=ui(18), accent=ACCENT_BLUE, bg=SOFT_BLUE),
                                 ], spacing=9),
@@ -4304,7 +4517,7 @@ def main(page: ft.Page):
                 bgcolor=CARD_BG,
                 border=make_border(CARD_BORDER),
                 border_radius=12,
-                padding=24,
+                padding=14 if phone_layout() else 24,
                 content=ft.Row([
                     ft.Container(
                         width=ui(50), height=ui(50),
@@ -4390,13 +4603,13 @@ def main(page: ft.Page):
                         ft.Text("Past 7 reporting days · automatically refreshes", size=ui(11), color=TEXT_MUTED),
                     ], spacing=1),
                     live_refresh_text,
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True, run_spacing=6),
                 ft.Divider(color=CARD_BORDER, height=ui(12)),
                 ft.Row(day_columns, spacing=6, scroll=ft.ScrollMode.AUTO),
                 ft.Container(height=ui(4)),
                 ft.Container(
-                    bgcolor="#FBF6EA" if "Spike" in fresh_warning or "⚠" in fresh_warning else "#EEF7F4",
-                    border=ft.Border.all(1, "#E8D9B9" if "Spike" in fresh_warning or "⚠" in fresh_warning else "#CCE3DB"),
+                    bgcolor=("#3A2F1D" if dark_mode else "#FBF6EA") if ("Spike" in fresh_warning or "⚠" in fresh_warning) else ("#17352E" if dark_mode else "#EEF7F4"),
+                    border=ft.Border.all(1, ("#6B5430" if dark_mode else "#E8D9B9") if ("Spike" in fresh_warning or "⚠" in fresh_warning) else ("#2F6B58" if dark_mode else "#CCE3DB")),
                     border_radius=6, padding=8,
                     content=ft.Text(
                         fresh_warning.replace("⚠️ ", "").replace("✓ ", ""), size=ui(11),
@@ -4523,7 +4736,7 @@ def main(page: ft.Page):
                         ft.Row([
                             ft.Text(f"{h.get('old_status') or 'Submitted'} → {h.get('new_status')}", size=ui(12), weight="bold", color=TEXT_DARK),
                             ft.Text(str(h.get("changed_at", "")).replace("T", " "), size=ui(10.5), color=TEXT_MUTED),
-                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True, run_spacing=2),
                         ft.Text(f"By: {h.get('changed_by') or 'system'}", size=ui(10.8), color=ACCENT_BLUE),
                         ft.Text(h.get("notes") or "No note", size=ui(10.8), color=TEXT_MUTED),
                     ], spacing=2),
@@ -4532,7 +4745,7 @@ def main(page: ft.Page):
                 items = [ft.Text("No status history yet.", color=TEXT_MUTED)]
             dlg = ft.AlertDialog(
                 title=ft.Text(f"Case History — {case.get('case_code')}", weight="bold"),
-                content=ft.Container(width=540, height=390, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=6)),
+                content=ft.Container(width=fit_width(540), height=fit_height(390), content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=6)),
                 actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda e: close_dialog(dlg))],
             )
             open_dialog(dlg)
@@ -4543,18 +4756,18 @@ def main(page: ft.Page):
                 options=[ft.dropdown.Option(x) for x in [
                     "Health & Sanitation", "Public Safety", "Public Infrastructure",
                     "Peace & Order", "Others / General"
-                ]], width=430,
+                ]], width=fit_width(430),
             )
             sentiment_field = ft.Dropdown(
                 label="Correct sentiment", value=case.get("sentiment") or "Neutral",
-                options=[ft.dropdown.Option(x) for x in ["Negative", "Neutral", "Positive"]], width=430,
+                options=[ft.dropdown.Option(x) for x in ["Negative", "Neutral", "Positive"]], width=fit_width(430),
             )
             priority_field = ft.Dropdown(
                 label="Correct priority", value=case.get("priority") or "Medium",
-                options=[ft.dropdown.Option(x) for x in ["Low", "Medium", "High", "Urgent"]], width=430,
+                options=[ft.dropdown.Option(x) for x in ["Low", "Medium", "High", "Urgent"]], width=fit_width(430),
             )
             note_field = ft.TextField(
-                label="Reason for override", multiline=True, min_lines=2, max_lines=4, width=430,
+                label="Reason for override", multiline=True, min_lines=2, max_lines=4, width=fit_width(430),
                 hint_text="Explain why the automated classification is being corrected.",
             )
             error_text = ft.Text("", size=ui(11), color=ACCENT_RED)
@@ -4614,7 +4827,7 @@ def main(page: ft.Page):
 
             override_dlg = ft.AlertDialog(
                 title=ft.Text(f"Manual Override — {case.get('case_code')}", weight="bold"),
-                content=ft.Container(width=460, content=ft.Column([
+                content=ft.Container(width=fit_width(460, 96), content=ft.Column([
                     ft.Text("Correct the automated classification. The case remains in its current workflow stage.", size=ui(11.5), color=TEXT_MUTED),
                     sector_field, sentiment_field, priority_field, note_field, error_text,
                 ], spacing=7, tight=True)),
@@ -4642,7 +4855,7 @@ def main(page: ft.Page):
                     ),
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 content=ft.Container(
-                    width=650, height=430,
+                    width=fit_width(650), height=fit_height(430),
                     content=ft.Column([
                         ft.Text("Resident Feedback", size=ui(10.5), weight="bold", color=TEXT_MUTED),
                         ft.Container(
@@ -4660,7 +4873,7 @@ def main(page: ft.Page):
                             padding=9, bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), border_radius=7,
                             content=ft.Text(case.get("precedent") or "No precedent attached.", size=ui(11), color=TEXT_DARK),
                         ),
-                        make_ragas_metrics_ui(load_ragas_metrics(case.get("case_code"))),
+                        make_ragas_metrics_ui(load_ragas_metrics(case.get("case_code")), dark=dark_mode),
                         ft.Divider(color=CARD_BORDER, height=ui(8)),
                         ft.Text("Administrative Action", size=ui(10.5), weight="bold", color=TEXT_MUTED),
                         ft.Row([
@@ -4691,7 +4904,6 @@ def main(page: ft.Page):
                         ft.Text("Select a complaint from the queue to review its details.", size=ui(11.5), color=TEXT_MUTED, text_align=ft.TextAlign.CENTER),
                     ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=5),
                 )
-                page.update()
                 return
 
             try:
@@ -4721,7 +4933,7 @@ def main(page: ft.Page):
 
             def open_note_dialog(e=None):
                 note_field = ft.TextField(
-                    label="Administrative note", multiline=True, min_lines=3, max_lines=6, width=430,
+                    label="Administrative note", multiline=True, min_lines=3, max_lines=6, width=fit_width(430),
                     hint_text="Add follow-up instructions, referral details, or review notes...",
                 )
                 error_text = ft.Text("", color=ACCENT_RED, size=ui(11))
@@ -4737,7 +4949,7 @@ def main(page: ft.Page):
 
                 note_dlg = ft.AlertDialog(
                     title=ft.Text(f"Add Note — {c.get('case_code')}", weight="bold"),
-                    content=ft.Container(width=460, content=ft.Column([note_field, error_text], spacing=6, tight=True)),
+                    content=ft.Container(width=fit_width(460, 96), content=ft.Column([note_field, error_text], spacing=6, tight=True)),
                     actions=[
                         ft.TextButton(content=ft.Text("Cancel", size=ui(13.5)), on_click=lambda ev: close_dialog(note_dlg)),
                         ft.Button(content=ft.Text("Save Note", size=ui(14.5)), bgcolor=ACCENT_BLUE, color="white", on_click=save_note),
@@ -4766,7 +4978,7 @@ def main(page: ft.Page):
                     items = [ft.Text("No status history yet.", color=TEXT_MUTED)]
                 history_dlg = ft.AlertDialog(
                     title=ft.Text(f"Case History — {c.get('case_code')}", weight="bold"),
-                    content=ft.Container(width=540, height=390, content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=6)),
+                    content=ft.Container(width=fit_width(540), height=fit_height(390), content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=6)),
                     actions=[ft.TextButton(content=ft.Text("Close", size=ui(13.5)), on_click=lambda ev: close_dialog(history_dlg))],
                 )
                 open_dialog(history_dlg)
@@ -4804,7 +5016,7 @@ def main(page: ft.Page):
                     content=ft.Text(c.get("precedent", "No precedent attached."), size=ui(11), color=TEXT_DARK),
                     bgcolor=SURFACE_ALT, border=make_border(CARD_BORDER), padding=9, border_radius=7,
                 ),
-                make_ragas_metrics_ui(load_ragas_metrics(c.get("case_code"))),
+                make_ragas_metrics_ui(load_ragas_metrics(c.get("case_code")), dark=dark_mode),
                 ft.Row([
                     ft.Button(content=ft.Text("Approve & Assign", size=ui(14.5)), bgcolor=ACCENT_BLUE, color="white", expand=True, on_click=handle_approve),
                     ft.OutlinedButton(content=ft.Text("Escalate", size=ui(14)), expand=True, on_click=handle_escalate_admin),
@@ -4884,61 +5096,97 @@ def main(page: ft.Page):
 
         rebuild_case_review_queue(_filter_active_cases(active_cases))
 
-        table_rows = []
-        visible_active_cases = _filter_active_cases(active_cases)
-        for case in visible_active_cases[:50]:
-            snippet = case["raw_text"][:34] + "..." if len(case["raw_text"]) > 34 else case["raw_text"]
-            priority = case.get("priority", "Medium")
-            p_color = ACCENT_RED if priority == "Urgent" else (ACCENT_ORANGE if priority == "High" else ACCENT_BLUE)
-            table_rows.append(
-                ft.DataRow(
-                    cells=[
-                        ft.DataCell(ft.Text(case["case_code"], size=ui(12), color=ACCENT_BLUE, weight="bold")),
-                        ft.DataCell(ft.Text(str(case.get("submitted_at") or "—")[:16].replace("T", " "), size=ui(10.8), color=TEXT_MUTED)),
-                        ft.DataCell(ft.Text(snippet, size=ui(12), color=TEXT_DARK)),
-                        ft.DataCell(ft.Text(case.get("sector", "General"), size=ui(11), color=TEXT_SECONDARY)),
-                        ft.DataCell(ft.Text(case.get("sentiment", "Neutral"), size=ui(11), color=TEXT_DARK)),
-                        ft.DataCell(
-                            ft.Container(
-                                width=ui(84),
-                                height=ui(30),
-                                alignment=ft.Alignment.CENTER,
-                                content=ft.Text(
-                                    priority,
-                                    size=ui(10),
-                                    color="white",
-                                    weight="bold",
-                                    text_align=ft.TextAlign.CENTER,
-                                ),
-                                bgcolor=p_color,
-                                border_radius=ui(6),
-                            )
-                        ),
-                    ],
-                    on_select_change=lambda e, selected=case: go_admin_tab("case_review", selected),
+        def render_active_queue(cases):
+            shown = list(cases[:50])
+            if not shown:
+                return ft.Container(
+                    alignment=ft.Alignment.CENTER, padding=30,
+                    content=ft.Text("No active cases in the queue.", size=ui(12), color=TEXT_MUTED),
                 )
-            )
+            if phone_layout():
+                cards = []
+                for case in shown:
+                    priority = case.get("priority", "Medium")
+                    p_color = ACCENT_RED if priority == "Urgent" else (ACCENT_ORANGE if priority == "High" else ACCENT_BLUE)
+                    cards.append(
+                        ft.Container(
+                            bgcolor=SURFACE_ALT,
+                            border=make_border(CARD_BORDER),
+                            border_radius=8,
+                            padding=10,
+                            on_click=lambda e, selected=case: go_admin_tab("case_review", selected),
+                            content=ft.Column([
+                                ft.Row([
+                                    ft.Text(case["case_code"], size=ui(12), color=ACCENT_BLUE, weight="bold"),
+                                    ft.Container(
+                                        bgcolor=p_color,
+                                        border_radius=6,
+                                        padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+                                        content=ft.Text(priority, size=ui(10), color="white", weight="bold"),
+                                    ),
+                                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                                ft.Text(
+                                    case.get("raw_text") or "",
+                                    size=ui(11),
+                                    color=TEXT_DARK,
+                                    max_lines=2,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                ),
+                                ft.Text(
+                                    f"{case.get('sector', 'General')} · {case.get('sentiment', 'Neutral')}",
+                                    size=ui(10),
+                                    color=TEXT_MUTED,
+                                ),
+                            ], spacing=4),
+                        )
+                    )
+                return ft.Column(cards, spacing=8, scroll=ft.ScrollMode.AUTO, expand=True)
 
-        queue_content = ft.DataTable(
-            columns=[
-                ft.DataColumn(ft.Text("CASE ID", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                ft.DataColumn(ft.Text("SUBMITTED", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                ft.DataColumn(ft.Text("COMPLAINT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                ft.DataColumn(ft.Text("SECTOR", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                ft.DataColumn(ft.Text("SENTIMENT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                ft.DataColumn(ft.Text("PRIORITY", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-            ],
-            rows=table_rows,
-            show_checkbox_column=False,
-            heading_row_height=42,
-            data_row_min_height=48,
-        ) if table_rows else ft.Container(
-            alignment=ft.Alignment.CENTER, padding=30,
-            content=ft.Text("No active cases in the queue.", size=ui(12), color=TEXT_MUTED),
-        )
+            table_rows = []
+            for case in shown:
+                snippet = case["raw_text"][:34] + "..." if len(case["raw_text"]) > 34 else case["raw_text"]
+                priority = case.get("priority", "Medium")
+                p_color = ACCENT_RED if priority == "Urgent" else (ACCENT_ORANGE if priority == "High" else ACCENT_BLUE)
+                table_rows.append(
+                    ft.DataRow(
+                        cells=[
+                            ft.DataCell(ft.Text(case["case_code"], size=ui(12), color=ACCENT_BLUE, weight="bold")),
+                            ft.DataCell(ft.Text(str(case.get("submitted_at") or "—")[:16].replace("T", " "), size=ui(10.8), color=TEXT_MUTED)),
+                            ft.DataCell(ft.Text(snippet, size=ui(12), color=TEXT_DARK)),
+                            ft.DataCell(ft.Text(case.get("sector", "General"), size=ui(11), color=TEXT_SECONDARY)),
+                            ft.DataCell(ft.Text(case.get("sentiment", "Neutral"), size=ui(11), color=TEXT_DARK)),
+                            ft.DataCell(
+                                ft.Container(
+                                    width=ui(84),
+                                    height=ui(30),
+                                    alignment=ft.Alignment.CENTER,
+                                    content=ft.Text(priority, size=ui(10), color="white", weight="bold", text_align=ft.TextAlign.CENTER),
+                                    bgcolor=p_color,
+                                    border_radius=ui(6),
+                                )
+                            ),
+                        ],
+                        on_select_change=lambda e, selected=case: go_admin_tab("case_review", selected),
+                    )
+                )
+            table = ft.DataTable(
+                columns=[
+                    ft.DataColumn(ft.Text("CASE ID", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                    ft.DataColumn(ft.Text("SUBMITTED", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                    ft.DataColumn(ft.Text("COMPLAINT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                    ft.DataColumn(ft.Text("SECTOR", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                    ft.DataColumn(ft.Text("SENTIMENT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                    ft.DataColumn(ft.Text("PRIORITY", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
+                ],
+                rows=table_rows,
+                show_checkbox_column=False,
+                heading_row_height=42,
+                data_row_min_height=48,
+            )
+            return ft.Row([table], scroll=ft.ScrollMode.AUTO)
 
         queue_body = ft.Container(
-            content=ft.Row([queue_content], scroll=ft.ScrollMode.AUTO),
+            content=render_active_queue(_filter_active_cases(active_cases)),
             expand=True,
         )
 
@@ -5040,56 +5288,7 @@ def main(page: ft.Page):
         def rebuild_active_queue():
             fresh_cases = _filter_active_cases(_cases_for_statuses(fetch_all_complaints(), ACTIVE_STATUSES))
             rebuild_case_review_queue(fresh_cases)
-            fresh_rows = []
-            for case in fresh_cases[:50]:
-                snippet = case["raw_text"][:34] + "..." if len(case["raw_text"]) > 34 else case["raw_text"]
-                priority = case.get("priority", "Medium")
-                p_color = ACCENT_RED if priority == "Urgent" else (ACCENT_ORANGE if priority == "High" else ACCENT_BLUE)
-                fresh_rows.append(
-                    ft.DataRow(
-                        cells=[
-                            ft.DataCell(ft.Text(case["case_code"], size=ui(12), color=ACCENT_BLUE, weight="bold")),
-                            ft.DataCell(ft.Text(str(case.get("submitted_at") or "—")[:16].replace("T", " "), size=ui(10.8), color=TEXT_MUTED)),
-                            ft.DataCell(ft.Text(snippet, size=ui(12), color=TEXT_DARK)),
-                            ft.DataCell(ft.Text(case.get("sector", "General"), size=ui(11), color=TEXT_SECONDARY)),
-                            ft.DataCell(ft.Text(case.get("sentiment", "Neutral"), size=ui(11), color=TEXT_DARK)),
-                            ft.DataCell(
-                            ft.Container(
-                                width=ui(84),
-                                height=ui(30),
-                                alignment=ft.Alignment.CENTER,
-                                content=ft.Text(
-                                    priority,
-                                    size=ui(10),
-                                    color="white",
-                                    weight="bold",
-                                    text_align=ft.TextAlign.CENTER,
-                                ),
-                                bgcolor=p_color,
-                                border_radius=ui(6),
-                            )
-                        ),
-                        ],
-                        on_select_change=lambda e, selected=case: go_admin_tab("case_review", selected),
-                    )
-                )
-            fresh_queue_content = (
-                ft.DataTable(
-                    columns=[
-                        ft.DataColumn(ft.Text("CASE ID", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                        ft.DataColumn(ft.Text("SUBMITTED", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                        ft.DataColumn(ft.Text("COMPLAINT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                        ft.DataColumn(ft.Text("SECTOR", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                        ft.DataColumn(ft.Text("SENTIMENT", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                        ft.DataColumn(ft.Text("PRIORITY", size=ui(10.5), weight="bold", color=TEXT_MUTED)),
-                    ],
-                    rows=fresh_rows, show_checkbox_column=False, heading_row_height=42, data_row_min_height=48,
-                ) if fresh_rows else ft.Container(
-                    alignment=ft.Alignment.CENTER, padding=30,
-                    content=ft.Text("No active cases in the queue.", size=ui(12), color=TEXT_MUTED),
-                )
-            )
-            queue_body.content = ft.Row([fresh_queue_content], scroll=ft.ScrollMode.AUTO)
+            queue_body.content = render_active_queue(fresh_cases)
 
         feedback_tab_body = ft.Container(expand=True)
 
@@ -5200,7 +5399,7 @@ def main(page: ft.Page):
                     spacing=8,
                 ),
                 content=ft.Container(
-                    width=430,
+                    width=fit_width(430),
                     content=ft.Column(
                         [
                             ft.Text(
@@ -5334,7 +5533,9 @@ def main(page: ft.Page):
             except Exception:
                 pass
 
-        def admin_page_container(content, *, padding=22):
+        def admin_page_container(content, *, padding=None):
+            if padding is None:
+                padding = 12 if phone_layout() else 22
             """Wrap every Admin tab inside one consistent full-width card."""
             return ft.Container(
                 expand=True,
@@ -5568,23 +5769,23 @@ def main(page: ft.Page):
                     color=TEXT_MUTED,
                 ),
                 ft.Container(
-                    bgcolor="#ECFDF5",
-                    border=ft.Border.all(1, "#A7F3D0"),
+                    bgcolor="#17352E" if dark_mode else "#ECFDF5",
+                    border=ft.Border.all(1, "#2F6B58" if dark_mode else "#A7F3D0"),
                     border_radius=12,
                     padding=16,
                     content=ft.Column([
-                        ft.Text("RECORDED HUMAN EVALUATION", size=ui(12), weight="bold", color="#065F46"),
+                        ft.Text("RECORDED HUMAN EVALUATION", size=ui(12), weight="bold", color="#8FD3B9" if dark_mode else "#065F46"),
                         ft.Text(
                             f"Rubric average: {eval_stats['overall_avg']:.2f} / 5.0 ({eval_stats['total']} ratings)"
                             if eval_stats.get("total") else "Rubric average: Not evaluated",
-                            size=ui(14), weight="bold", color="#047857",
+                            size=ui(14), weight="bold", color="#C9E7DB" if dark_mode else "#047857",
                         ),
-                        ft.Text(kappa_lines[0], size=ui(12), color="#065F46"),
-                        ft.Text(kappa_lines[1], size=ui(12), color="#065F46"),
+                        ft.Text(kappa_lines[0], size=ui(12), color="#8FD3B9" if dark_mode else "#065F46"),
+                        ft.Text(kappa_lines[1], size=ui(12), color="#8FD3B9" if dark_mode else "#065F46"),
                         ft.Text(
                             f"RAGAS: Faithfulness {rag_stats['faithfulness']:.0%}, Relevance {rag_stats['answer_relevance']:.0%}, Context {rag_stats['context_precision']:.0%} ({rag_stats['n']} stored rows)"
                             if rag_stats.get("n") else "RAGAS: Not evaluated",
-                            size=ui(12), color="#065F46",
+                            size=ui(12), color="#8FD3B9" if dark_mode else "#065F46",
                         ),
                         ft.Text(
                             "Model metrics: " + "; ".join(
@@ -5592,7 +5793,7 @@ def main(page: ft.Page):
                                 + (f"{row['accuracy']:.0%}" if row.get("accuracy") is not None else "n/a")
                                 for row in bench_rows[:6]
                             ) if bench_rows else "Model metrics: Not evaluated",
-                            size=ui(11), color="#065F46",
+                            size=ui(11), color="#8FD3B9" if dark_mode else "#065F46",
                         ),
                     ], spacing=4),
                 ),
@@ -5606,13 +5807,8 @@ def main(page: ft.Page):
                         ft.Text("• Resident intake is anonymized before storage.", size=ui(12), color=TEXT_MUTED),
                         ft.Text(f"• Live PII engine: {pii_status['label']}.", size=ui(12), color=TEXT_MUTED),
                         ft.Divider(color=CARD_BORDER),
-                        ft.Text("MUNICIPAL DATASET ALLOCATION (500 RECORDS)", size=ui(13), weight="bold", color=TEXT_DARK),
-                        ft.Text("• Health & Sanitation: 100 entries (80 synthetic + 20 augmented)", size=ui(12), color=TEXT_MUTED),
-                        ft.Text("• Public Safety: 100 entries (70 synthetic + 30 augmented)", size=ui(12), color=TEXT_MUTED),
-                        ft.Text("• Public Infrastructure: 100 entries (90 synthetic + 10 augmented)", size=ui(12), color=TEXT_MUTED),
-                        ft.Text("• Peace & Order: 100 entries (60 synthetic + 40 augmented)", size=ui(12), color=TEXT_MUTED),
-                        ft.Text("• Others / General: 100 entries (50 synthetic + 50 augmented)", size=ui(12), color=TEXT_MUTED),
-                        ft.Text("• Split: 70% Train (350), 15% Validation (75), 15% Testing (75)", size=ui(12), color=TEXT_MUTED),
+                        ft.Text("TRAINING CORPUS USED BY THIS SYSTEM", size=ui(13), weight="bold", color=TEXT_DARK),
+                        *[ft.Text("• " + line, size=ui(12), color=TEXT_MUTED) for line in training_corpus_lines()],
                     ], spacing=5),
                 ),
             ],
@@ -5782,7 +5978,12 @@ def main(page: ft.Page):
         main_admin_content = ft.Container(
             expand=True,
             bgcolor=PAGE_BG,
-            padding=ft.Padding.only(left=22, right=22, top=18, bottom=22),
+            padding=ft.Padding.only(
+                left=12 if phone_layout() else 22,
+                right=12 if phone_layout() else 22,
+                top=12 if phone_layout() else 18,
+                bottom=12 if phone_layout() else 22,
+            ),
             animate=ft.Animation(180, ft.AnimationCurve.EASE_OUT),
             content=admin_tab_content,
         )
@@ -5824,22 +6025,46 @@ def main(page: ft.Page):
         set_active_view("gateway")
 
     def build_gateway_view():
-        page.theme_mode = ft.ThemeMode.LIGHT
-        page.bgcolor = "#EEF3F8"
+        dark = bool(ui_preferences.get("resident_dark") or ui_preferences.get("admin_dark"))
+        page.theme_mode = ft.ThemeMode.DARK if dark else ft.ThemeMode.LIGHT
 
-        BG = "#EEF3F8"
-        CARD = "#FFFFFF"
-        BORDER = "#DCE5EE"
-        NAVY = "#17365D"
-        BLUE = "#2F5DA8"
-        TEXT = "#22324A"
-        MUTED = "#77869A"
-        FIELD_BG = "#F7FAFD"
+        if dark:
+            BG = "#0F1722"
+            CARD = "#151F2D"
+            BORDER = "#2A394B"
+            NAVY = "#2F5DA8"
+            TITLE = "#E7EDF5"
+            TEXT = "#E7EDF5"
+            MUTED = "#9AA9BC"
+            FIELD_BG = "#192433"
+            TAB_IDLE = "#1B2A3D"
+        else:
+            BG = "#EEF3F8"
+            CARD = "#FFFFFF"
+            BORDER = "#DCE5EE"
+            NAVY = "#17365D"
+            TITLE = "#17365D"
+            TEXT = "#22324A"
+            MUTED = "#77869A"
+            FIELD_BG = "#F7FAFD"
+            TAB_IDLE = "#F5F7FA"
+        page.bgcolor = BG
+
+        def toggle_gateway_theme(e=None):
+            ui_preferences["resident_dark"] = not dark
+            ui_preferences["admin_dark"] = not dark
+            save_ui_preferences()
+            set_active_view("gateway")
 
         auth_mode = gateway_mode
+        narrow = phone_layout()
+        card_pad = 16 if narrow else 28
+        outer_pad = 12 if narrow else 24
+        card_w = fit_width(520, outer_pad * 2 + 8)
+        inner_w = max(220, card_w - card_pad * 2)
         # Keep the authentication card compact instead of stretching across the window.
-        body_holder = ft.Container(width=450)
-        tabs_holder = ft.Container(width=460)
+        body_holder = ft.Container(width=inner_w)
+        tabs_holder = ft.Container(width=inner_w)
 
         def tab_button(label, mode):
             active = (
@@ -5850,7 +6075,7 @@ def main(page: ft.Page):
                 expand=True,
                 height=ui(42),
                 alignment=ft.Alignment.CENTER,
-                bgcolor=NAVY if active else "#F5F7FA",
+                bgcolor=NAVY if active else TAB_IDLE,
                 border_radius=5,
                 content=ft.Text(label, size=ui(12.5), weight="bold" if active else "normal", color="white" if active else MUTED),
                 on_click=lambda e: switch_tab(mode),
@@ -5953,11 +6178,24 @@ def main(page: ft.Page):
                     alignment=ft.Alignment.CENTER,
                     content=ico("account_balance", size=ui(24), color="white"),
                 ),
-                ft.Text("Barangay Decision Support System", size=ui(21), weight="bold", color=NAVY),
-                ft.Text("Barangay Decision Support System", size=ui(11), color=MUTED),
+                ft.Text(
+                    "Barangay Decision Support System",
+                    size=ui(16 if narrow else 21),
+                    weight="bold",
+                    color=TITLE,
+                    text_align=ft.TextAlign.CENTER,
+                    width=inner_w,
+                ),
+                ft.Text(
+                    "Resident feedback, case tracking, and official review",
+                    size=ui(11),
+                    color=MUTED,
+                    text_align=ft.TextAlign.CENTER,
+                    width=inner_w,
+                ),
                 ft.Container(height=ui(6)),
-                ft.Text(title, size=ui(18), weight="bold", color=TEXT),
-                ft.Text(subtitle, size=ui(12), color=MUTED, text_align=ft.TextAlign.CENTER),
+                ft.Text(title, size=ui(16 if narrow else 18), weight="bold", color=TEXT, text_align=ft.TextAlign.CENTER, width=inner_w),
+                ft.Text(subtitle, size=ui(12), color=MUTED, text_align=ft.TextAlign.CENTER, width=inner_w),
             ], spacing=3, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
 
         def build_auth_body():
@@ -5968,10 +6206,10 @@ def main(page: ft.Page):
                 email = ft.TextField(
                     label="Email",
                     hint_text="resident@example.com",
-                    width=450,
+                    width=inner_w,
                     height=ui(52),
                     text_size=ui(14),
-                    bgcolor=FIELD_BG,
+                    bgcolor=FIELD_BG, color=TEXT, cursor_color=TEXT,
                     border_color=BORDER,
                     on_submit=lambda e: sign_in_resident(e, email, password, error_text),
                 )
@@ -5979,10 +6217,10 @@ def main(page: ft.Page):
                     label="Password",
                     password=True,
                     can_reveal_password=True,
-                    width=450,
+                    width=inner_w,
                     height=ui(52),
                     text_size=ui(14),
-                    bgcolor=FIELD_BG,
+                    bgcolor=FIELD_BG, color=TEXT, cursor_color=TEXT,
                     border_color=BORDER,
                     on_submit=lambda e: sign_in_resident(e, email, password, error_text),
                 )
@@ -5998,7 +6236,7 @@ def main(page: ft.Page):
                         bgcolor=NAVY,
                         color="white",
                         height=ui(48),
-                        width=450,
+                        width=inner_w,
                         on_click=continue_as_guest,
                     ),
                     ft.Text(
@@ -6012,8 +6250,9 @@ def main(page: ft.Page):
                     ], spacing=8),
                     email, password,
                     ft.OutlinedButton(
-                        content=ft.Text("Sign In", size=ui(14)),
-                        height=ui(46), width=450,
+                        content=ft.Text("Sign In", size=ui(14), color=TEXT),
+                        height=ui(46), width=inner_w,
+                        style=ft.ButtonStyle(side=ft.BorderSide(1, BORDER), bgcolor=CARD),
                         on_click=lambda e: sign_in_resident(e, email, password, error_text),
                     ),
                     error_text,
@@ -6026,10 +6265,10 @@ def main(page: ft.Page):
             if mode == "official":
                 username = ft.TextField(
                     label="Staff username",
-                    width=450,
+                    width=inner_w,
                     height=ui(52),
                     text_size=ui(14),
-                    bgcolor=FIELD_BG,
+                    bgcolor=FIELD_BG, color=TEXT, cursor_color=TEXT,
                     border_color=BORDER,
                     on_submit=lambda e: sign_in_official(e, username, password, error_text),
                 )
@@ -6037,38 +6276,38 @@ def main(page: ft.Page):
                     label="Password",
                     password=True,
                     can_reveal_password=True,
-                    width=450,
+                    width=inner_w,
                     height=ui(52),
                     text_size=ui(14),
-                    bgcolor=FIELD_BG,
+                    bgcolor=FIELD_BG, color=TEXT, cursor_color=TEXT,
                     border_color=BORDER,
                     on_submit=lambda e: sign_in_official(e, username, password, error_text),
                 )
                 return ft.Column([
                     common_header("Official access", "Authorized barangay officials and staff only."),
                     ft.Container(height=ui(8)), username, password,
-                    ft.Button(content=ft.Text("Sign In as Official", size=ui(14.5)), bgcolor=NAVY, color="white", height=ui(46), width=450, on_click=lambda e: sign_in_official(e, username, password, error_text)),
+                    ft.Button(content=ft.Text("Sign In as Official", size=ui(14.5)), bgcolor=NAVY, color="white", height=ui(46), width=inner_w, on_click=lambda e: sign_in_official(e, username, password, error_text)),
                     error_text,
                 ], spacing=ui(10), horizontal_alignment=ft.CrossAxisAlignment.CENTER)
 
-            name = ft.TextField(label="Full name", width=450, height=ui(52), text_size=ui(14), bgcolor=FIELD_BG, border_color=BORDER)
-            email = ft.TextField(label="Email", hint_text="resident@example.com", width=450, height=ui(52), text_size=ui(14), bgcolor=FIELD_BG, border_color=BORDER)
-            password = ft.TextField(label="Password", password=True, can_reveal_password=True, width=450, height=ui(52), text_size=ui(14), bgcolor=FIELD_BG, border_color=BORDER)
+            name = ft.TextField(label="Full name", width=inner_w, height=ui(52), text_size=ui(14), bgcolor=FIELD_BG, color=TEXT, cursor_color=TEXT, border_color=BORDER)
+            email = ft.TextField(label="Email", hint_text="resident@example.com", width=inner_w, height=ui(52), text_size=ui(14), bgcolor=FIELD_BG, color=TEXT, cursor_color=TEXT, border_color=BORDER)
+            password = ft.TextField(label="Password", password=True, can_reveal_password=True, width=inner_w, height=ui(52), text_size=ui(14), bgcolor=FIELD_BG, color=TEXT, cursor_color=TEXT, border_color=BORDER)
             confirm = ft.TextField(
                 label="Confirm password",
                 password=True,
                 can_reveal_password=True,
-                width=450,
+                width=inner_w,
                 height=ui(52),
                 text_size=ui(14),
-                bgcolor=FIELD_BG,
+                bgcolor=FIELD_BG, color=TEXT, cursor_color=TEXT,
                 border_color=BORDER,
                 on_submit=lambda e: register_resident(e, name, email, password, confirm, error_text),
             )
             return ft.Column([
                 common_header("Create resident account", "Optional: create an account to keep your complaint history available whenever you sign in."),
                 ft.Container(height=ui(6)), name, email, password, confirm,
-                ft.Button(content=ft.Text("Create Account", size=ui(14.5)), bgcolor=NAVY, color="white", height=ui(46), width=450, on_click=lambda e: register_resident(e, name, email, password, confirm, error_text)),
+                ft.Button(content=ft.Text("Create Account", size=ui(14.5)), bgcolor=NAVY, color="white", height=ui(46), width=inner_w, on_click=lambda e: register_resident(e, name, email, password, confirm, error_text)),
                 error_text,
                 ft.TextButton(content=ft.Text("Back to Resident Access", size=ui(13.5)), on_click=lambda e: switch_tab("resident")),
             ], spacing=ui(9), horizontal_alignment=ft.CrossAxisAlignment.CENTER)
@@ -6077,13 +6316,22 @@ def main(page: ft.Page):
         body_holder.content = build_auth_body()
 
         auth_card = ft.Container(
-            width=520,
+            width=card_w,
             bgcolor=CARD,
             border=ft.Border.all(1, BORDER),
             border_radius=12,
-            padding=30,
+            padding=card_pad,
             content=ft.Column(
                 [
+                    ft.Row([
+                        ft.Container(expand=True),
+                        ft.IconButton(
+                            icon=ft.Icons.LIGHT_MODE_OUTLINED if dark else ft.Icons.DARK_MODE_OUTLINED,
+                            icon_color=TEXT,
+                            tooltip="Switch to light mode" if dark else "Switch to dark mode",
+                            on_click=toggle_gateway_theme,
+                        ),
+                    ]),
                     tabs_holder,
                     ft.Container(height=ui(10)),
                     ft.Container(content=body_holder),
@@ -6105,18 +6353,30 @@ def main(page: ft.Page):
             ),
         )
 
+        if narrow:
+            gateway_body = ft.Column(
+                [ft.Container(height=8), auth_card, ft.Container(height=20)],
+                scroll=ft.ScrollMode.AUTO,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                expand=True,
+            )
+        else:
+            gateway_body = auth_card
+
         return ft.Container(
             expand=True,
             bgcolor=BG,
-            padding=20,
+            padding=outer_pad,
             alignment=ft.Alignment.CENTER,
-            content=auth_card,
+            content=gateway_body,
         )
 
     def set_active_view(view_name):
+        sync_viewport(getattr(page, "width", None), getattr(page, "height", None))
         current_view["name"] = view_name
         admin_refresh_generation["value"] += 1
         if view_name == "admin" and not session_user.get("user"):
+            gateway_mode["value"] = "official"
             content_area.content = build_gateway_view()
             page.update()
             return
@@ -6133,13 +6393,28 @@ def main(page: ft.Page):
         page.update()
 
     page.add(content_area)
+    layout_state = {"bucket": None}
+
+    def on_page_resize(e):
+        sync_viewport(getattr(page, "width", None), getattr(page, "height", None))
+        bucket = layout_bucket()
+        if bucket == layout_state["bucket"]:
+            return
+        layout_state["bucket"] = bucket
+        set_active_view(current_view["name"])
+
+    page.on_resized = on_page_resize
     init_view = os.environ.get("BRGY_INITIAL_VIEW", "gateway").lower()
     if len(sys.argv) > 1 and sys.argv[1].lower() in ("resident", "admin", "gateway"):
         init_view = sys.argv[1].lower()
     set_active_view(init_view)
 
-def launch_flet_dashboard(target_main, app_title="Barangay Decision Support System", preferred_port=8550):
-    """Run Barangay Decision Support System locally and avoid crashing when port 8550 is busy."""
+def choose_dashboard_port(preferred_port=8550):
+    """Return (host, port) for the dashboard, or None when every local candidate is busy.
+
+    A busy preferred port, including 8552, moves to the next free candidate and
+    prints a PORT NOTICE. Hosting platforms that set PORT keep that exact port.
+    """
     import socket
 
     raw_port = os.environ.get("PORT") or os.environ.get("FLET_SERVER_PORT")
@@ -6151,51 +6426,60 @@ def launch_flet_dashboard(target_main, app_title="Barangay Decision Support Syst
         requested_port = int(preferred_port)
 
     if is_cloud:
-        # Keep cloud-compatible behavior when a hosting platform provides PORT.
-        chosen_port = requested_port
         host = os.environ.get("HOST") or os.environ.get("FLET_SERVER_IP") or "0.0.0.0"
-    else:
-        # Local-only by default. Search for the first genuinely free port.
-        host = os.environ.get("HOST") or os.environ.get("FLET_SERVER_IP") or "127.0.0.1"
-        candidate_ports = [
-            requested_port,
-            requested_port + 1,
-            requested_port + 2,
-            requested_port + 3,
-            requested_port + 4,
-            8560,
-            8565,
-        ]
+        return host, requested_port
 
-        chosen_port = None
-        for candidate in candidate_ports:
-            probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                # Do NOT enable SO_REUSEADDR here on Windows. It can make a busy
-                # port appear available during the probe even though Uvicorn
-                # cannot actually bind to it afterwards.
-                probe.bind((host, candidate))
-                chosen_port = candidate
-                break
-            except OSError:
-                continue
-            finally:
-                probe.close()
+    host = os.environ.get("HOST") or os.environ.get("FLET_SERVER_IP") or "127.0.0.1"
+    candidate_ports = [
+        requested_port,
+        requested_port + 1,
+        requested_port + 2,
+        requested_port + 3,
+        requested_port + 4,
+        8560,
+        8565,
+    ]
 
-        if chosen_port is None:
-            print(
-                "\n[PORT ERROR] Could not find a free local port.\n"
-                "Close old Barangay Decision Support System/Python terminals and try again.\n",
-                flush=True,
-            )
-            return
+    chosen_port = None
+    for candidate in candidate_ports:
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            # Windows SO_REUSEADDR can make a busy port look free during the
+            # probe even though Uvicorn cannot bind it afterwards. On Linux it
+            # only skips TIME_WAIT, so a restart can reclaim the preferred port.
+            if sys.platform != "win32":
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            probe.bind((host, candidate))
+            chosen_port = candidate
+            break
+        except OSError:
+            continue
+        finally:
+            probe.close()
 
-        if chosen_port != requested_port:
-            print(
-                f"\n[PORT NOTICE] Port {requested_port} is already in use. "
-                f"Using port {chosen_port} instead.",
-                flush=True,
-            )
+    if chosen_port is None:
+        print(
+            "\n[PORT ERROR] Could not find a free local port.\n"
+            "Close old Barangay Decision Support System/Python terminals and try again.\n",
+            flush=True,
+        )
+        return None
+
+    if chosen_port != requested_port:
+        print(
+            f"\n[PORT NOTICE] Port {requested_port} is already in use. "
+            f"Using port {chosen_port} instead.",
+            flush=True,
+        )
+    return host, chosen_port
+
+
+def launch_flet_dashboard(target_main, app_title="Barangay Decision Support System", preferred_port=8550):
+    """Run Barangay Decision Support System locally and avoid crashing when the preferred port is busy."""
+    chosen = choose_dashboard_port(preferred_port)
+    if chosen is None:
+        return
+    host, chosen_port = chosen
 
     local_display_host = "127.0.0.1" if host == "0.0.0.0" else host
     print(
