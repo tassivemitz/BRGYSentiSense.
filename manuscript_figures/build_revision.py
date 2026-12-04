@@ -21,9 +21,8 @@ from reportlab.platypus import (
     Spacer,
     Table,
     TableStyle,
-    ListFlowable,
-    ListItem,
-    KeepTogether,
+    Image,
+    PageBreak,
 )
 
 ROOT = Path("/home/lawrenceatienza/Alfonso/Barangay Sentisense/BRGYSentiSense")
@@ -88,6 +87,15 @@ def styles():
 
 def P(text, style):
     return Paragraph(text, style)
+
+
+def fit_image(path: Path, max_w, max_h):
+    im = Image(str(path))
+    scale = min(max_w / im.imageWidth, max_h / im.imageHeight)
+    im.drawWidth = im.imageWidth * scale
+    im.drawHeight = im.imageHeight * scale
+    im.hAlign = "CENTER"
+    return im
 
 
 def green_table(data, col_widths):
@@ -158,6 +166,8 @@ def build_addon(path: Path):
     add_page(
         [
             P("Why Table 7 and Figure 4 look strong, and where they break", title),
+            fit_image(ROOT / "models/confusion_matrix_sector.png", 4.8 * inch, 3.15 * inch),
+            P("Added figure. Sector confusion matrix for the 5,430 least-similar complaints. The discussion below reads the cells.", small),
             P(
                 "Table 7 and Figure 4 answer Specific Objective 1 for sector routing, using the TF-IDF plus logistic regression edge model. The model was fit on 59,477 rows and scored on 5,430 least-similar complaints. It was right on 5,031 of them: 92.65 percent accuracy and 0.9192 macro F1. The matrix is the raw model. Dashboard overrides are not in these counts.",
                 body,
@@ -186,6 +196,8 @@ def build_addon(path: Path):
     add_page(
         [
             P("Why Figure 5 is almost a single dark cell", title),
+            fit_image(ROOT / "models/confusion_matrix_sentiment.png", 4.8 * inch, 3.15 * inch),
+            P("Added figure. Sentiment confusion matrix. Almost every complaint in this split is Negative.", small),
             P(
                 "Figure 5 answers Specific Objective 1 for sentiment. The TF-IDF sentiment model is correct on 5,426 of 5,430 complaints, which is the 99.93 percent accuracy reported in this chapter, with macro F1 0.9662. The matrix shows the three classes were not equally present.",
                 body,
@@ -206,6 +218,8 @@ def build_addon(path: Path):
     add_page(
         [
             P("Why Figure 6 is accurate and still not independent judgment", title),
+            fit_image(ROOT / "models/confusion_matrix_priority.png", 4.8 * inch, 3.15 * inch),
+            P("Added figure. Priority confusion matrix. Errors stay on the next tier.", small),
             P(
                 "Figure 6 answers Specific Objective 1 for priority. The priority model is correct on 5,247 of 5,430 complaints, 96.63 percent accuracy and 0.9581 macro F1. The four labels are Urgent, High, Medium, and Low. On this split the correct cells are Urgent 2,105, High 2,262, Medium 817, and Low 63.",
                 body,
@@ -286,7 +300,13 @@ def build_addon(path: Path):
     # --- before Chapter 5: SO3 expansion ---
     add_page(
         [
-            P("Specific Objective 3, continued. What the dashboard actually does", title),
+            P("Implemented dashboard, reported with the results", title),
+            P(
+                "These screens belong in Chapter 4 because Specific Objective 3 is a result, not a sketch. Chapter 3, Figures 1 and 2, stay the initial design presented at the defense. The figure on this page is the resident portal after the revisions. The administrative interior keeps the queues, charts, case review, and legal context from that design, and the current build adds the dark theme, the phone card list, and an override that stores a reason.",
+                body,
+            ),
+            fit_image(RESIDENT, 6.2 * inch, 3.35 * inch),
+            P("Added figure. Current resident portal. Guest intake in Bikol-Naga, Filipino, or English, five sector chips, and the Case ID with a private tracking PIN.", small),
             P(
                 "The dashboard section above is short because it reported demonstration totals and then stopped. This addition walks the implemented Flet interface against Specific Objective 3: legal context beside the recommendation, a priority queue, sentiment trend, and a place for the user to rate or correct the model. The screens are the current resident portal and the administrative portal, including the dark theme and the layout used on a phone.",
                 body,
@@ -341,12 +361,87 @@ def build_addon(path: Path):
             ),
         ]
     )
+    story.append(NextPage())
+
+    # --- Chapter 5, after the recommendations ---
+    add_page(
+        [
+            P("Added to the summary of findings", title),
+            P(
+                "Chapter 4 is where the scores and the working screens are judged. Chapter 3 only shows the initial design. The findings below carry the matrix explanations forward so the summary does not stop at the headline percentages.",
+                body,
+            ),
+            P(
+                "Specific Objective 1. The edge model routes 5,031 of 5,430 complaints to the right sector, 92.65 percent, macro F1 0.9192. That strength comes from repeated sector words, not from an unseen offense title. The 399 misses sit where Infrastructure overlaps Safety and where Others / General absorbs borderline wording. Sentiment is correct on 5,426 of 5,430, 99.93 percent, because 5,364 complaints are Negative. An always-Negative answer would already be about 98.77 percent accurate and would score only about 0.33 macro F1. Priority is correct on 5,247 of 5,430, 96.63 percent, because the labels are produced by the rule of sentiment, sector risk, and severity words. Mistakes stay on the next tier. Urgent is not sent to Low on that set. The same rule is why the score is not an independent human judgment.",
+                body,
+            ),
+            P(
+                "Specific Objective 2. On the least-similar wording split, XLM-RoBERTa, mBERT, and TF-IDF plus the linear classifier are within about 7 of 5,430 cases. The templates carry the same sector words the linear model counts, and both transformers memorized them: training loss fell near 0.005 and 0.001 while validation loss stayed near 0.69 and 0.71. The comparison that was missing from the defense summary is the withheld-title check. Twelve offense titles are held out, 480 complaints, and no title is shared between fit and test. Macro F1 falls to 0.7284 for TF-IDF plus logistic regression, 0.7072 for mBERT, and 0.6818 for XLM-RoBERTa. Peace and Order is the collapse for the linear model, F1 0.1159 on 120 rows. Health and Infrastructure reach a TF-IDF F1 of 1.0 on only 40 rows each, so those perfect cells are a small sample. This check does not replace Table 9. Retrieval stays a qualitative review by one Pili official. No Cohen’s kappa and no library RAGAS score are claimed.",
+                body,
+            ),
+            P(
+                "Specific Objective 3. The resident portal in Chapter 4 accepts a complaint in Bikol-Naga, Filipino, or English, returns a Case ID and a private PIN, and shows sector, sentiment, language, and confidence. The official side keeps the priority queue, the sentiment view, the retrieved ordinance text, and a correction that stores both labels and a reason. The card totals already printed in this manuscript, 593 complaints, 237 urgent or high, average sentiment −0.42, and 93.3 percent confidence, are demonstration telemetry. They are not a field count and they are not a new accuracy.",
+                body,
+            ),
+        ]
+    )
+    story.append(NextPage())
+    add_page(
+        [
+            P("Added to the conclusions", title),
+            P(
+                "The three specific objectives are met as a working prototype, with the limits in the findings still in force. The system can sort a code-switched complaint into sector, sentiment, and priority, then place a retrieved ordinance beside a recommendation. It cannot be left to file the case alone. The 399 sector errors and the priority mistakes that stay on a neighboring tier are the reason the officer’s override remains part of the result, not a later wish.",
+                body,
+            ),
+            P(
+                "There is no practical winner among mBERT, XLM-RoBERTa, and the TF-IDF edge model on familiar offense wording. A barangay terminal can run the edge model. A machine with a GPU can run either transformer when the wording is less like the templates. The withheld-title drop, especially in Peace and Order, is the conclusion that should sit beside the near tie. A high score on least-similar wording means a familiar offense said in a less typical way. It does not mean a new offense title will be named correctly.",
+                body,
+            ),
+            P(
+                "The sentiment conclusion has to be read with the class counts. The 99.93 percent accuracy is a small step above always answering Negative. Macro F1 is the number that shows the Neutral and Positive rows, and those rows are 22 and 44. One miss on either class moves the precision sharply. Priority looks stable on the synthetic rule and was weak on the 500-row pilot, where only 2 of 11 Urgent cases were recovered. Live unscripted wording was still placed below Urgent. That check was not a counted test, so it is not given a rate. It is enough to keep a person in front of the queue.",
+                body,
+            ),
+            P(
+                "The dashboard conclusion is that the interface asked for by Specific Objective 3 is present: legal context, queues, a sentiment view, and a correction with an audit trail. Privacy scrubbing removes marked names, phone numbers, and addresses before storage. Text with no marker, such as a bare personal name, is not claimed to be removed. No usability score, no turnaround-time study, and no multi-barangay rater study were collected, so the prototype is not an impact evaluation.",
+                body,
+            ),
+        ]
+    )
+    story.append(NextPage())
+    add_page(
+        [
+            P("Added to the recommendations", title),
+            P(
+                "The next test should be complaints whose offense title was not in training, with enough rows in Peace and Order, Public Infrastructure, and Public Safety to see whether the overlap in Figure 4 survives outside the templates. The 40-row perfect scores should not be used as a deployment claim.",
+                body,
+            ),
+            P(
+                "Sentiment should be reported with the class counts beside the accuracy. A future set needs more Neutral and Positive complaints before the 0.9662 macro F1 is treated as balanced three-class skill. Priority labels should be assigned by officers on real complaints, rather than only by the sentiment-and-keyword rule, before the 96.63 percent is treated as triage judgment.",
+                body,
+            ),
+            P(
+                "Retrieved ordinance passages and the Llama 3 reply should be saved case by case before any RAGAS percentage is printed. One reviewer can check whether a reply is plausible. One reviewer cannot produce Cohen’s kappa. A reply-language match rate should be counted on a saved set of Bikol-Naga, Filipino, and English complaints before a number is written in that blank.",
+                body,
+            ),
+            P(
+                "A supervised pilot can use the override log already stored by the dashboard. The pilot should keep both the model label and the officer’s label, scrub marked personal data, and avoid treating the demonstration card totals as the barangay’s caseload. Dark mode and the phone layout are interface facts. They are not a System Usability Scale result.",
+                body,
+            ),
+        ]
+    )
 
     def _footer(canvas, doc_):
         canvas.saveState()
+        canvas.setFillColor(Color(0.90, 0.97, 0.92))
+        canvas.rect(0, 0, letter[0], letter[1], fill=1, stroke=0)
+        canvas.setFillColor(GREEN)
+        canvas.rect(0, letter[1] - 26, letter[0], 26, fill=1, stroke=0)
+        canvas.setFillColor(white)
+        canvas.setFont("Times-Bold", 8)
+        canvas.drawString(0.7 * inch, letter[1] - 16, "Added after the final defense. Green highlight marks new text. The three specific objectives are unchanged.")
         canvas.setFillColor(GREEN)
         canvas.setFont("Times-Italic", 8)
-        canvas.drawString(0.85 * inch, 0.42 * inch, "Added after the final defense. Green text is new. The three specific objectives are unchanged.")
+        canvas.drawString(0.7 * inch, 0.38 * inch, "Chapter 3 keeps the initial design. These pages belong to the chapter where they are inserted.")
         canvas.restoreState()
 
     doc.build(story, onFirstPage=_footer, onLaterPages=_footer)
@@ -377,15 +472,15 @@ def replace_figure(doc, page_index, xref, image_path: Path):
     return True
 
 
-def green_caption(page, y, text):
-    rect = pymupdf.Rect(108, y, 540, y + 22)
+def green_caption(page, y, text, height=16):
+    rect = pymupdf.Rect(108, y, 530, y + height)
     page.insert_textbox(
         rect,
         text,
         fontsize=8,
         fontname="times-italic",
         color=(0.04, 0.42, 0.20),
-        align=0,
+        align=1,
     )
 
 
@@ -405,49 +500,60 @@ def close_language_blank(page):
     )
 
 
+HEADINGS = [
+    ("Why Table 6 looks perfectly even", 87),
+    ("Why Table 7 and Figure 4 look strong", 93),
+    ("Why Figure 5 is almost a single dark cell", 95),
+    ("Why Figure 6 is accurate and still not independent judgment", 97),
+    ("Why Table 8 is low", 99),
+    ("Why Table 9 shows a near tie", 102),
+    ("Implemented dashboard, reported with the results", 106),
+    ("Added to the summary of findings", 115),
+]
+
+
 def main():
     if not BACKUP.exists():
-        shutil.copy2(SRC, BACKUP)
+        raise SystemExit(f"Missing defense original: {BACKUP}")
     build_addon_fixed(ADDON)
-    doc = pymupdf.open(SRC)
-    resident_ok = replace_figure(doc, 71, 876, RESIDENT)
-    admin_ok = replace_figure(doc, 72, 886, ADMIN)
-    if resident_ok:
-        green_caption(
-            doc[71],
-            330,
-            "Revised after the final defense. Figure 1 is the current resident portal.",
-        )
-    if admin_ok:
-        green_caption(
-            doc[72],
-            668,
-            "Revised after the final defense. Figure 2 is the current administrative dashboard.",
-        )
+    # Always rebuild from the untouched defense PDF.
+    doc = pymupdf.open(BACKUP)
+    # Chapter 3 stays the initial design. One green line points to Chapter 4.
+    green_caption(
+        doc[71],
+        329,
+        "Initial design. The implemented dashboard is reported in Chapter 4.",
+    )
+    green_caption(
+        doc[72],
+        668,
+        "Initial design. The implemented dashboard is reported in Chapter 4.",
+    )
     close_language_blank(doc[103])
 
     addon = pymupdf.open(ADDON)
+    groups = []
+    current = None
     for i, page in enumerate(addon):
-        head = " ".join((page.get_text() or "").split())[:90]
-        print(f"addon {i}: {head}")
-    # Insert from the end so earlier page indexes stay valid.
-    # Addon page order must match this list.
-    # 0 Table 6, 1 Fig 4, 2 Fig 5, 3 Fig 6, 4 Table 8, 5 Table 9, 6-8 SO3
-    inserts = [
-        (110, list(range(6, addon.page_count))),
-        (101, [5]),
-        (99, [4]),
-        (97, [3]),
-        (95, [2]),
-        (93, [1]),
-        (87, [0]),
-    ]
-    for index, pages in inserts:
-        doc.insert_pdf(addon, from_page=pages[0], to_page=pages[-1], start_at=index)
+        text = page.get_text() or ""
+        hit = next((title for title, _ in HEADINGS if title in text), None)
+        print(f"addon {i}: {hit or 'continuation'}")
+        if hit:
+            current = {"title": hit, "pages": [i]}
+            groups.append(current)
+        elif current is not None:
+            current["pages"].append(i)
+    by_title = {title: index for title, index in HEADINGS}
+    # High indexes first so the lower insert points stay valid.
+    ordered = sorted(groups, key=lambda g: by_title[g["title"]], reverse=True)
+    for group in ordered:
+        pages = group["pages"]
+        doc.insert_pdf(addon, from_page=pages[0], to_page=pages[-1], start_at=by_title[group["title"]])
+        print("inserted", group["title"], "at", by_title[group["title"]], "pages", pages)
     tmp = FIG / "_revised.pdf"
     doc.save(tmp, garbage=4, deflate=True)
     shutil.move(tmp, OUT)
-    print("pages", doc.page_count, "resident", resident_ok, "admin", admin_ok, "addon", addon.page_count)
+    print("pages", doc.page_count, "groups", len(groups))
 
 
 if __name__ == "__main__":
