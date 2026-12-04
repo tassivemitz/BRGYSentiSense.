@@ -25,3 +25,5 @@ sector_training_dataset/
 extracted_pdf_dataset.csv.*
 *.csv.*
 *.before_*
+.pdftools/
+manuscript_figures/_preview/
